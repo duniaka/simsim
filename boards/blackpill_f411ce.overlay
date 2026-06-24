@@ -1,0 +1,4 @@
+/* Disable Zephyr SPI driver — SPI1 owned directly via LL in main.c */
+&spi1 {
+	status = "disabled";
+};
