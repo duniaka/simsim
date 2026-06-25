@@ -1,0 +1,26 @@
+/*
+ * ESP32-C6 devkit overlay for the ISO-7816 SIM simulator.
+ *
+ * GPSPI2 is owned directly (register-level + GDMA) by src/spi.c, exactly like
+ * the STM32 build owns SPI1 via LL. Disable the Zephyr SPI driver so it does
+ * not touch the peripheral or claim the pins.
+ *
+ * Pin map (see src/spi.c CARD_* defines and README.md):
+ *   GPIO6  <- Card CLK  (routed to GPSPI2 SCK input via the GPIO matrix)
+ *   GPIO7  <-> Card I/O (GPSPI2 single-data "sio" line, half-duplex)
+ *   GPIO4  <- Card RST  (plain GPIO input + rising-edge interrupt)
+ */
+
+&spi2 {
+	status = "disabled";
+};
+
+/ {
+	rst_mon: rst-mon {
+		compatible = "gpio-keys";
+		rst_pin: rst-pin {
+			gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
+			label = "Card RST";
+		};
+	};
+};
