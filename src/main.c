@@ -224,6 +224,7 @@ int main(void)
 	state_t state = ST_WAIT_RST1;
 	dec_t   dec   = {0};
 	uint64_t rpos = 0;
+	int64_t  rst2_deadline = 0;
 
 	while (1) {
 		switch (state) {
@@ -232,11 +233,18 @@ int main(void)
 			if (!rst_event) break;
 			rst_event = false;
 			printf("rst1\n");
+			rst2_deadline = k_uptime_get() + 200;
 			state = ST_WAIT_RST2;
 			break;
 
 		case ST_WAIT_RST2:
-			if (!rst_event) break;
+			if (!rst_event) {
+				if (k_uptime_get() >= rst2_deadline) {
+					printf("rst2 timeout\n");
+					state = ST_WAIT_RST1;
+				}
+				break;
+			}
 			rst_event = false;
 			printf("rst2\n");
 			state = ST_SEND_ATR;
@@ -254,6 +262,7 @@ int main(void)
 			expand_bytes(atr, ATR_LEN, DELAY_ETU);
 			spi_send_buf();
 			spi_start_rx();
+			rst_event = false; /* discard any glitch during TX */
 			printf("ATR sent\n");
 			dec  = (dec_t){0};
 			rpos = 0;
@@ -271,13 +280,21 @@ int main(void)
 					rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]);
 			}
 			if (rst_event) {
-				printf("rst in rxcmd dbg=%d\n", dbg);
+				printf("rst pa4:");
+				for (int i = 0; i < 10; i++) {
+					for (int j = 0; j < ETU_CLOCKS; j++) {
+						while (!LL_GPIO_IsInputPinSet(GPIOA, LL_GPIO_PIN_5));
+						while (LL_GPIO_IsInputPinSet(GPIOA, LL_GPIO_PIN_5));
+					}
+					printf("%d", LL_GPIO_IsInputPinSet(GPIOA, LL_GPIO_PIN_4));
+				}
+				printf("\n");
 				rst_event = false;
 				spi_stop_rx();
 				dec   = (dec_t){0};
 				rpos  = 0;
 				dbg   = 0;
-				state = ST_WAIT_RST1;
+				state = ST_SEND_ATR;
 				break;
 			}
 			uint64_t wpos = rx_write_bits();
