@@ -1,3 +1,5 @@
+/* Layer 1 — SPI sampling: SPI1 slave clocked by the reader oversamples the
+ * ISO7816 I/O line into a circular DMA buffer (RX), and drives it (TX/spi_send). */
 #include <stm32f4xx_ll_spi.h>
 #include <stm32f4xx_ll_bus.h>
 #include <stm32f4xx_ll_gpio.h>
@@ -24,7 +26,8 @@ void spi_init(void)
 
 	LL_GPIO_SetPinMode(GPIOA, LL_GPIO_PIN_6, LL_GPIO_MODE_ALTERNATE);
 	LL_GPIO_SetAFPin_0_7(GPIOA, LL_GPIO_PIN_6, LL_GPIO_AF_5);
-	LL_GPIO_SetPinPull(GPIOA, LL_GPIO_PIN_6, LL_GPIO_PULL_UP);
+	// Important to keep on OPENDRAIN, as the reader may pull the line down - possible short.
+	LL_GPIO_SetPinPull(GPIOA, LL_GPIO_PIN_6, LL_GPIO_OUTPUT_OPENDRAIN);
 	LL_GPIO_SetPinSpeed(GPIOA, LL_GPIO_PIN_6, LL_GPIO_SPEED_FREQ_VERY_HIGH);
 
 	LL_SPI_SetMode(SPI1, LL_SPI_MODE_SLAVE);
@@ -97,13 +100,13 @@ void spi_send(const uint8_t *buf, size_t len)
 	LL_SPI_SetTransferDirection(SPI1, LL_SPI_HALF_DUPLEX_TX);
 
 	LL_DMA_DisableStream(DMA2, LL_DMA_STREAM_3);
-	while (LL_DMA_IsEnabledStream(DMA2, LL_DMA_STREAM_3));
+	while (LL_DMA_IsEnabledStream(DMA2, LL_DMA_STREAM_3)) {}
 	LL_DMA_ClearFlag_TC3(DMA2);
 	LL_DMA_SetMemoryAddress(DMA2, LL_DMA_STREAM_3, (uint32_t)(buf + 1));
 	LL_DMA_SetDataLength(DMA2, LL_DMA_STREAM_3, len - 1);
 	LL_DMA_EnableStream(DMA2, LL_DMA_STREAM_3);
 
-	while (LL_GPIO_IsInputPinSet(GPIOA, LL_GPIO_PIN_5));
+	while (LL_GPIO_IsInputPinSet(GPIOA, LL_GPIO_PIN_5)) {};
 	SPI1->DR = buf[0];
 	LL_SPI_Enable(SPI1);
 	LL_SPI_EnableDMAReq_TX(SPI1);
@@ -118,25 +121,28 @@ void spi_send(const uint8_t *buf, size_t len)
 	LL_SPI_Enable(SPI1);
 }
 
-uint64_t spi_rx_bits_written(void)
+/* Total oversamples captured since spi_start_rx, as one ever-increasing count.
+ * The DMA writes into rx_buf as a ring: NDTR counts DOWN from RX_BUF_SIZE to 0,
+ * then reloads to RX_BUF_SIZE and repeats. So NDTR going UP since last call = a
+ * wrap just happened; rx_tc tallies wraps. total = wraps*size + bytes-into-lap.
+ * ponytail: MUST be polled at least once per wrap, else a lap is missed
+ * silently. spi_rx_has_overrun() flags the resulting data loss; shrink RX_BUF_SIZE only
+ * if that ever trips. Has a side effect (updates the wrap tally) — call once
+ * per loop, not repeatedly. */
+uint64_t spi_rx_sample_count(void)
 {
-	uint32_t ndtr = LL_DMA_GetDataLength(DMA2, LL_DMA_STREAM_2);
-	if (ndtr > rx_ndtr_prev) rx_tc++;
+	uint32_t ndtr = LL_DMA_GetDataLength(DMA2, LL_DMA_STREAM_2);  /* bytes left before wrap */
+	if (ndtr > rx_ndtr_prev) rx_tc++;                            /* went up => wrapped */
 	rx_ndtr_prev = ndtr;
-	return ((uint64_t)rx_tc * RX_BUF_SIZE + (RX_BUF_SIZE - ndtr)) * 8;
+	return ((uint64_t)rx_tc * RX_BUF_SIZE + (RX_BUF_SIZE - ndtr)) * 8;  /* *8: bytes -> samples */
 }
 
-int spi_rx_bit(uint64_t pos)
+uint32_t spi_rx_mask(void)
 {
-	return (rx_buf[(pos / 8) % RX_BUF_SIZE] >> (pos % 8)) & 1;
+	return RX_BUF_SIZE - 1;  /* byte-index wrap mask; RX_BUF_SIZE is pow2 */
 }
 
-uint32_t spi_rx_ndtr(void)
-{
-	return LL_DMA_GetDataLength(DMA2, LL_DMA_STREAM_2);
-}
-
-int spi_rx_ovr(void)
+int spi_rx_has_overrun(void)
 {
 	return LL_SPI_IsActiveFlag_OVR(SPI1);
 }

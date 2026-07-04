@@ -11,4 +11,12 @@
 			label = "Card RST";
 		};
 	};
+
+	card_presence: card-presence {
+		compatible = "gpio-leds";
+		card_pres_pin: card-pres-pin {
+			gpios = <&gpioa 7 GPIO_ACTIVE_LOW>;
+			label = "Card Present";
+		};
+	};
 };
