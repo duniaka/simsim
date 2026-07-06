@@ -1,6 +1,16 @@
 /* Disable Zephyr SPI driver — SPI1 owned directly via LL in main.c */
 &spi1 {
+	pinctrl-0 = <&spi1_sck_pa5 &spi1_miso_pa6>;
+	pinctrl-names = "default";
 	status = "disabled";
+};
+
+&spi1_miso_pa6 {
+	/* ISO7816 I/O line: open-drain, external pull-up. Never push-pull —
+	 * the reader may drive the line and push-pull would short it. */
+	drive-open-drain;
+	/delete-property/ bias-pull-down;
+	bias-disable;
 };
 
 / {

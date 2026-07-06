@@ -1,0 +1,204 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>simsim WebUSB debug</title>
+<style>
+  body { font-family: monospace; padding: 1em; }
+  label { display: block; margin: 0.4em 0; }
+  button { margin-right: 0.5em; }
+  #log { background: #111; color: #cfc; padding: 0.8em; height: 30em; overflow-y: scroll; white-space: pre-wrap; }
+  .err { color: #f88; }
+</style>
+
+<button id="connect">Connect</button>
+<button id="disconnect" disabled>Disconnect</button>
+<button id="clear">Clear log</button>
+
+<label>ATR (hex):
+  <input id="atr" size="60" value="3B 8E 80 1F 02 80 31 E0 73 FE 21 1B 66 D0 02 40 10 15 00 04">
+  <button id="setatr" disabled>Send SET_ATR</button>
+</label>
+
+<label>APDU reply (hex):
+  <input id="apdu-reply" size="60" placeholder="90 00">
+  <button id="sendapdu" disabled>Send APDU_REPLY</button>
+</label>
+
+<pre id="log"></pre>
+
+<script>
+const VID = 0x2fe3, PID = 0x000a;
+const EP = 1;           // OUT 0x01 / IN 0x81
+const ENV_IN = 21;      // ID(4) UART_TIME(8) CORE_TIME(8) TYPE(1)
+const MAX_IN = 512;
+
+let dev = null, hostId = 0;
+
+const logEl = document.getElementById("log");
+const log = (cls, ...a) => {
+  const line = document.createElement("span");
+  if (cls) line.className = cls;
+  line.textContent = a.join(" ") + "\n";
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+};
+
+const hex = b => [...b].map(x => x.toString(16).padStart(2, "0")).join(" ");
+const parseHex = s => new Uint8Array(
+  s.trim().split(/\s+/).filter(Boolean).map(x => parseInt(x, 16))
+);
+
+function setConnected(on) {
+  document.getElementById("connect").disabled = on;
+  document.getElementById("disconnect").disabled = !on;
+  document.getElementById("setatr").disabled = !on;
+  document.getElementById("sendapdu").disabled = !on;
+}
+
+// ── decode device→host events ────────────────────────────────────────────────
+function onEvent(bytes) {
+  if (bytes.length < ENV_IN) {
+    log("err", `IN  runt (${bytes.length}B): ${hex(bytes)}`);
+    return;
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const id   = v.getUint32(0, true);
+  const type = v.getUint8(20);
+  const ext       = bytes.subarray(ENV_IN);
+  const ev        = ext.length ? new DataView(ext.buffer, ext.byteOffset, ext.byteLength) : null;
+
+  switch (type) {
+    case 0x01: {  // HELLO: LEN(2) PROTO_VER(2) FW[LEN-2]
+      const len = ev.getUint16(0, true), proto = ev.getUint16(2, true);
+      const fw  = new TextDecoder().decode(ext.subarray(4, 2 + len));
+      log("", `HELLO        id=${id} proto=${proto} fw="${fw}"`);
+      break;
+    }
+    case 0x02:
+      log("", `RESET_COLD   id=${id}`);
+      break;
+    case 0x03:
+      log("", `RESET_SOFT   id=${id}`);
+      break;
+    case 0x04:
+      log("", `READY        id=${id}`);
+      break;
+    case 0x05: {  // MODE_UPDATE: F(2) clk_hz(4) proto(1)
+      const F      = ev.getUint16(0, true);
+      const clk_hz = ev.getUint32(2, true);
+      const proto  = ev.getUint8(6);
+      log("", `MODE_UPDATE  id=${id} F=${F} clk=${clk_hz}Hz proto=T=${proto}`);
+      break;
+    }
+    case 0x06:
+      log("", `IGNORE_1V8   id=${id}`);
+      break;
+    case 0x07: {  // APDU_REQUEST: LEN(2) PAYLOAD[LEN]
+      const len  = ev.getUint16(0, true);
+      const apdu = ext.subarray(2, 2 + len);
+      log("", `APDU_REQ     id=${id} [${len}]: ${hex(apdu)}`);
+      break;
+    }
+    case 0x08: {  // APDU_RESPONSE: LEN(2) PAYLOAD[LEN]
+      const len  = ev.getUint16(0, true);
+      const apdu = ext.subarray(2, 2 + len);
+      log("", `APDU_RESP    id=${id} [${len}]: ${hex(apdu)}`);
+      break;
+    }
+    case 0x09: {  // APDU_RESPONSE_INVALID: ERR(1) LEN(2) PAYLOAD[LEN]
+      const err  = ev.getUint8(0);
+      const len  = ev.getUint16(1, true);
+      const apdu = ext.subarray(3, 3 + len);
+      const errS = err === 0x01 ? "PARITY" : err === 0x02 ? "TRUNCATED" : `0x${err.toString(16)}`;
+      log("err", `APDU_INVALID id=${id} err=${errS} [${len}]: ${hex(apdu)}`);
+      break;
+    }
+    case 0x0a:
+      log("err", `EVT_OVR_HW   id=${id}`);
+      break;
+    case 0x0b:
+      log("err", `EVT_RING_LAP id=${id}`);
+      break;
+    case 0x0c: {  // ATR_SET: LEN(2)
+      const len = ev.getUint16(0, true);
+      log("", `ATR_SET      id=${id} stored ${len} bytes`);
+      break;
+    }
+    default:
+      log("err", `UNKNOWN      id=${id} type=0x${type.toString(16)}: ${hex(ext)}`);
+  }
+}
+
+// ── continuous read loop ─────────────────────────────────────────────────────
+async function readLoop() {
+  while (dev) {
+    let result;
+    try {
+      result = await dev.transferIn(EP, MAX_IN);
+    } catch (e) {
+      if (dev) log("err", "read error: " + e.message);
+      break;
+    }
+    if (result.status === "ok" && result.data.byteLength > 0)
+      onEvent(new Uint8Array(result.data.buffer));
+  }
+}
+
+// ── host→device helpers ──────────────────────────────────────────────────────
+function buildCmd(type, ext) {
+  const out = new Uint8Array(5 + ext.length);
+  const v   = new DataView(out.buffer);
+  v.setUint32(0, hostId++, true);
+  v.setUint8(4, type);
+  out.set(ext, 5);
+  return out;
+}
+
+function buildLenPayload(payload) {
+  const buf = new Uint8Array(2 + payload.length);
+  new DataView(buf.buffer).setUint16(0, payload.length, true);
+  buf.set(payload, 2);
+  return buf;
+}
+
+// ── UI handlers ──────────────────────────────────────────────────────────────
+document.getElementById("connect").onclick = async () => {
+  try {
+    dev = await navigator.usb.requestDevice({ filters: [{ vendorId: VID, productId: PID }] });
+    await dev.open();
+    await dev.selectConfiguration(1);
+    await dev.claimInterface(0);
+    setConnected(true);
+    log("", `connected: ${dev.productName} by ${dev.manufacturerName}`);
+    void readLoop();  // fires HELLO immediately, then keeps polling
+  } catch (e) {
+    log("err", "connect failed: " + e.message);
+    dev = null;
+  }
+};
+
+document.getElementById("disconnect").onclick = async () => {
+  const d = dev;
+  dev = null;  // stops readLoop
+  try { await d.close(); } catch (_) {}
+  setConnected(false);
+  log("", "disconnected");
+};
+
+document.getElementById("clear").onclick = () => { logEl.textContent = ""; };
+
+document.getElementById("setatr").onclick = async () => {
+  if (!dev) return;
+  const atr = parseHex(document.getElementById("atr").value);
+  const cmd = buildCmd(0x03, buildLenPayload(atr));
+  log("", `OUT SET_ATR  [${atr.length}]: ${hex(atr)}`);
+  await dev.transferOut(EP, cmd);
+};
+
+document.getElementById("sendapdu").onclick = async () => {
+  if (!dev) return;
+  const apdu = parseHex(document.getElementById("apdu-reply").value);
+  const cmd  = buildCmd(0x01, buildLenPayload(apdu));
+  log("", `OUT APDU_REPLY [${apdu.length}]: ${hex(apdu)}`);
+  await dev.transferOut(EP, cmd);
+};
+</script>

@@ -23,7 +23,6 @@ void     spi_wait_etu(int etu);  /* busy-wait `etu` etus by counting reader cloc
 uint64_t spi_rx_sample_count(void);
 
 uint32_t spi_rx_mask(void);      /* byte-index wrap mask for the RX ring (size-1, pow2) */
-int      spi_rx_has_overrun(void);       /* nonzero if the SPI overrun flag tripped (data lost) */
 const uint8_t *spi_rx_buf(void); /* the circular RX sample buffer (byte-packed, LSB-first) */
 
 #endif

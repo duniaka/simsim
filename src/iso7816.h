@@ -5,6 +5,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/* Default etu length in card clocks (Fi/Di = 372/1). After PPS the terminal
+ * may renegotiate it anywhere in ~16..512 — the decoder takes it as a runtime
+ * arg (`f`/`etu`), this is only the power-on default and the TX/encode rate. */
 #define ETU_CLOCKS 372
 
 size_t iso7816_encode(uint8_t *dst, size_t dst_cap,
@@ -24,10 +27,12 @@ enum {
 
 /* Decode the next T=0 char from the circular sample buffer.
  * buf: byte-packed oversamples, bmask = (bytes-1) for wrap (buf size pow2).
- * wpos: total samples written so far (bit index). Returns a byte >=0,
- * ISO_PARITY_ERR (byte in low 8 bits still valid to inspect via caller),
- * ISO_FRAME_END, or ISO_NEED_MORE. */
-int dec_next(dec_t *d, const uint8_t *buf, uint32_t bmask, uint64_t wpos);
+ * wpos: total samples written so far (bit index). f: current etu length in
+ * samples (card clocks per bit) — pass the PPS-negotiated value, or
+ * ETU_CLOCKS before negotiation. Returns a byte >=0, ISO_PARITY_ERR (byte in
+ * low 8 bits still valid to inspect via caller), ISO_FRAME_END, or
+ * ISO_NEED_MORE. */
+int dec_next(dec_t *d, const uint8_t *buf, uint32_t bmask, uint64_t wpos, int f);
 
 /* Frame assembler sitting above dec_next: accumulates decoded bytes into one
  * complete T=0 command frame. Reset by zero-initializing: f = (iso_frame_t){0}
@@ -44,8 +49,9 @@ typedef struct {
  * skipped (logged as "!! "). Returns 1 when a frame is complete (bytes in
  * f->buf, length in f->len), 0 while more samples are needed. This is the
  * seam between waveform decoding and command processing: callers above it
- * only ever see whole frames. */
+ * only ever see whole frames. `etu` is the current etu length in samples
+ * (see dec_next). */
 int iso7816_frame_poll(iso_frame_t *f, const uint8_t *buf, uint32_t bmask,
-                       uint64_t wpos);
+                       uint64_t wpos, int etu);
 
 #endif
