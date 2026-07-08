@@ -148,7 +148,9 @@ async function readLoop() {
     try {
       result = await dev.transferIn(EP, MAX_IN);
     } catch (e) {
-      if (dev) log("err", "read error: " + e.message);
+      if (dev) log("err", "read error, disconnected: " + e.message);
+      dev = null; // device is gone: stop treating the buttons as usable
+      setConnected(false);
       break;
     }
     if (result.status === "ok" && result.data.byteLength > 0)
@@ -174,10 +176,14 @@ function buildLenPayload(payload) {
 }
 
 async function sendCardBytes(bytes, label) {
-  if (!dev) return;
+  if (!dev) { log("err", "SEND_BYTES: not connected"); return; }
   const cmd = buildCmd(0x01, buildLenPayload(bytes));  // 0x01 SEND_BYTES
   log("", `OUT SEND_BYTES [${bytes.length}]: ${hex(bytes)}${label ? " (" + label + ")" : ""}`);
-  await dev.transferOut(EP, cmd);
+  try {
+    await dev.transferOut(EP, cmd);
+  } catch (e) {
+    log("err", "SEND_BYTES transferOut failed: " + e.message);
+  }
 }
 
 // ── UI handlers ──────────────────────────────────────────────────────────────
@@ -207,15 +213,23 @@ document.getElementById("disconnect").onclick = async () => {
 document.getElementById("clear").onclick = () => { logEl.textContent = ""; };
 
 document.getElementById("setatr").onclick = async () => {
-  if (!dev) return;
-  const atr = parseHex(document.getElementById("atr").value);
-  const cmd = buildCmd(0x03, buildLenPayload(atr));
-  log("", `OUT SET_ATR  [${atr.length}]: ${hex(atr)}`);
-  await dev.transferOut(EP, cmd);
+  if (!dev) { log("err", "SET_ATR: not connected"); return; }
+  try {
+    const atr = parseHex(document.getElementById("atr").value);
+    const cmd = buildCmd(0x03, buildLenPayload(atr));
+    log("", `OUT SET_ATR  [${atr.length}]: ${hex(atr)}`);
+    await dev.transferOut(EP, cmd);
+  } catch (e) {
+    log("err", "SET_ATR failed: " + e.message);
+  }
 };
 
 document.getElementById("sendapdu").onclick = () => {
-  const apdu = parseHex(document.getElementById("apdu-reply").value);
-  void sendCardBytes(apdu);
+  try {
+    const apdu = parseHex(document.getElementById("apdu-reply").value);
+    void sendCardBytes(apdu);
+  } catch (e) {
+    log("err", "SEND_BYTES: bad hex input: " + e.message);
+  }
 };
 </script>
