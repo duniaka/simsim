@@ -73,11 +73,25 @@
  * fall behind by a few frames without the USB IRQ side stalling. */
 #define APDU_WEBUSB_RECV_DEPTH 4
 
+/* Device->host IN queue: one bulk-IN transfer is in flight at a time, so frames
+ * posted while it's busy wait here instead of being dropped. Depth absorbs a
+ * reply/event burst; a sustained overrun still drops (bounded). Device->host
+ * frames are small (per-byte events + short acks; a HELLO's git-describe is the
+ * largest, well under 64), so these slots are right-sized, not MAX_FRAME. */
+#define APDU_WEBUSB_SEND_DEPTH      32
+#define APDU_WEBUSB_SEND_FRAME_MAX  64
+
 /* One reassembled host frame, queued by the OUT completion for
  * apdu_webusb_recv() to dequeue on the bridge thread. */
 struct apdu_webusb_frame {
 	uint16_t len;
 	uint8_t data[APDU_WEBUSB_MAX_FRAME];
+};
+
+/* One outgoing device->host frame waiting for the IN endpoint (see send_q). */
+struct apdu_webusb_send_frame {
+	uint16_t len;
+	uint8_t data[APDU_WEBUSB_SEND_FRAME_MAX];
 };
 
 /*
@@ -107,8 +121,10 @@ struct apdu_webusb {
 	struct usbd_class_data *cdata; /* set on enable(), used by send()/re-arm */
 	struct k_msgq recv_q;
 	struct apdu_webusb_frame recv_buf[APDU_WEBUSB_RECV_DEPTH];
+	struct k_msgq send_q;  /* device->host frames awaiting the IN endpoint */
+	struct apdu_webusb_send_frame send_buf[APDU_WEBUSB_SEND_DEPTH];
 	atomic_t enabled;      /* interface enabled (see apdu_webusb_connected) */
-	atomic_t tx_in_flight; /* one apdu_webusb_send() in flight at a time */
+	atomic_t tx_in_flight; /* one bulk-IN transfer in flight at a time */
 };
 
 /*
@@ -141,10 +157,11 @@ size_t apdu_webusb_recv(struct apdu_webusb *aw, uint8_t *buf, size_t cap);
 
 /*
  * Queue one frame to go out on this interface's bulk IN, async, from any
- * thread. `len` up to APDU_WEBUSB_MAX_FRAME; the transport splits it across
- * 64-byte packets. Returns 0 if queued; negative if dropped — not connected
- * (-ENODEV) or the IN path is still busy (-EBUSY). On a drop the host sees the
- * frame-counter jump and knows it lost one.
+ * thread. `len` up to APDU_WEBUSB_SEND_FRAME_MAX (truncated past it); the frame
+ * is copied into the send queue and clocked out when the endpoint is free, so a
+ * frame posted while a transfer is in flight waits rather than being dropped.
+ * Returns 0 if queued; -ENODEV if not connected, -ENOSPC if the send queue is
+ * full (a bounded drop). On a drop the host sees the frame-counter jump.
  */
 int apdu_webusb_send(struct apdu_webusb *aw, const uint8_t *frame, size_t len);
 

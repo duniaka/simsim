@@ -44,10 +44,16 @@ enum {
 #define ETU_MAX 512
 #define ATR_MAX 33  /* ISO 7816-3 caps the ATR at 33 bytes */
 
-#define UPLINK_STACK_SIZE   1024
-#define DOWNLINK_STACK_SIZE 1024
-#define UPLINK_PRIO   K_PRIO_PREEMPT(1)  /* card timing: as close to the top as this app gets */
-#define DOWNLINK_PRIO K_PRIO_PREEMPT(10) /* blocks at 0% CPU; never contends for the wire */
+#define UPLINK_STACK_SIZE   2048
+#define DOWNLINK_STACK_SIZE 2048
+/* Downlink sits ABOVE uplink on purpose. Uplink is a non-blocking hot loop, so
+ * if it outranked downlink it would starve it and browser commands would never
+ * be serviced. Downlink blocks in apdu_webusb_recv() at 0% CPU ~always; a rare
+ * host frame briefly preempts uplink for bounded, non-blocking staging work,
+ * then it blocks again — so uplink still owns the wire the rest of the time.
+ * (The device_next USB threads are cooperative, so uplink can't starve them.) */
+#define DOWNLINK_PRIO K_PRIO_PREEMPT(1)
+#define UPLINK_PRIO   K_PRIO_PREEMPT(2)
 
 K_THREAD_STACK_DEFINE(uplink_stack, UPLINK_STACK_SIZE);
 K_THREAD_STACK_DEFINE(downlink_stack, DOWNLINK_STACK_SIZE);
@@ -65,11 +71,10 @@ static struct k_mutex encoder_lock;
  * owns the struct, driver has no state of its own). */
 static struct apdu_webusb apdu_usb;
 
-/* Set by the downlink thread just before it calls iso7816_session_set_pps(),
- * read by the uplink thread when the resulting MODE_UPDATE event comes back
- * off the session queue (which carries no payload of its own). Safe without
- * an extra lock: the write always happens-before the event is enqueued, and
- * the msgq's own synchronization carries that ordering to the reader. */
+/* Last etu the downlink thread applied — its own bookkeeping for the SET_MODE
+ * "F=0 keeps current" case. Downlink-thread-only now: the MODE_UPDATE ack's F
+ * rides inside the session event (s->etu), not this global, so there is no
+ * cross-thread read to race. */
 static uint16_t current_etu = 372;
 
 static uint64_t core_time_now(void)
@@ -79,7 +84,7 @@ static uint64_t core_time_now(void)
 	 * already knows the real core clock, so this holds regardless of board
 	 * clock config. Only for bridge-level frames (HELLO, ATR_SET) — wire
 	 * events use the stamp the session captured at post time instead. */
-	return k_cyc_to_ns_floor64(k_cycle_get_32()) / 50;
+	return k_cyc_to_ns_floor64(k_cycle_get_64()) / 50;
 }
 
 static void encode_and_send(const struct proto_evt *evt, uint64_t core_time)
@@ -138,7 +143,7 @@ static bool session_evt_to_proto(const struct iso7816_session *s,
 		return true;
 	case ISO7816_SESSION_EVT_MODE_UPDATE:
 		out->type = EVT_MODE_UPDATE;
-		out->mode.f = current_etu;
+		out->mode.f = s->etu; /* the etu this specific event carried */
 		return true;
 	case ISO7816_SESSION_EVT_IGNORE_1V8:
 		out->type = EVT_IGNORE_1V8;
@@ -219,11 +224,14 @@ static void downlink_thread(void *p1, void *p2, void *p3)
 			break;
 
 		case PROTO_CMD_SET_MODE:
-			if (cmd.set_mode.f != 0 && cmd.set_mode.f >= ETU_MIN &&
-			    cmd.set_mode.f <= ETU_MAX) {
+			/* F=0 (or out of range) keeps the current etu; a valid F adopts
+			 * it. Either way we ack with the effective etu (protocol-client.md:
+			 * "Device replies MODE_UPDATE"). Re-applying an unchanged etu is a
+			 * harmless no-op in iso7816_io. */
+			if (cmd.set_mode.f >= ETU_MIN && cmd.set_mode.f <= ETU_MAX) {
 				current_etu = cmd.set_mode.f;
-				iso7816_session_set_pps(s, cmd.set_mode.f);
 			}
+			iso7816_session_set_pps(s, current_etu);
 			break;
 
 		case PROTO_CMD_SET_ATR: {

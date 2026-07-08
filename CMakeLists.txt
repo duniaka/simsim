@@ -21,14 +21,14 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(sim_scan)
 
 # Redesigned app layer: main (entry) + bridge (composition root) + the two pure
-# protocol codecs. Listed sources are added only once they exist, so the tree
-# configures while the stack is still header-only.
-target_sources(app PRIVATE src/main.c)
-foreach(src src/bridge.c src/proto_encode.c src/proto_decode.c)
-  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${src})
-    target_sources(app PRIVATE ${src})
-  endif()
-endforeach()
+# protocol codecs. Added unconditionally so a missing/mistyped source is a hard
+# configure error, not a silent link failure.
+target_sources(app PRIVATE
+  src/main.c
+  src/bridge.c
+  src/proto_encode.c
+  src/proto_decode.c
+  src/commands.c)
 target_include_directories(app PRIVATE src)
 
 # Firmware version for the HELLO frame (specs/protocol.md).

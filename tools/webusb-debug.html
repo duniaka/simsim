@@ -18,9 +18,14 @@
   <button id="setatr" disabled>Send SET_ATR</button>
 </label>
 
-<label>APDU reply (hex):
+<label>Card reply bytes (hex):
   <input id="apdu-reply" size="60" placeholder="90 00">
-  <button id="sendapdu" disabled>Send APDU_REPLY</button>
+  <button id="sendapdu" disabled>Send SEND_BYTES</button>
+</label>
+
+<label>
+  <input type="checkbox" id="auto-reject">
+  Auto-reply "instruction not supported" (6D 00) to every command
 </label>
 
 <pre id="log"></pre>
@@ -28,10 +33,11 @@
 <script>
 const VID = 0x2fe3, PID = 0x000a;
 const EP = 1;           // OUT 0x01 / IN 0x81
-const ENV_IN = 21;      // ID(4) UART_TIME(8) CORE_TIME(8) TYPE(1)
+const ENV_IN = 13;      // ID(4) CORE_TIME(8) TYPE(1) — specs/protocol.md
 const MAX_IN = 512;
 
 let dev = null, hostId = 0;
+let hdrBuf = [];   // bytes of the in-flight T=0 command header (CLA INS P1 P2 P3)
 
 const logEl = document.getElementById("log");
 const log = (cls, ...a) => {
@@ -62,7 +68,8 @@ function onEvent(bytes) {
   }
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const id   = v.getUint32(0, true);
-  const type = v.getUint8(20);
+  const ct   = v.getBigUint64(4, true);   // CORE_TIME, 20 MHz ticks (50 ns)
+  const type = v.getUint8(12);
   const ext       = bytes.subarray(ENV_IN);
   const ev        = ext.length ? new DataView(ext.buffer, ext.byteOffset, ext.byteLength) : null;
 
@@ -70,61 +77,67 @@ function onEvent(bytes) {
     case 0x01: {  // HELLO: LEN(2) PROTO_VER(2) FW[LEN-2]
       const len = ev.getUint16(0, true), proto = ev.getUint16(2, true);
       const fw  = new TextDecoder().decode(ext.subarray(4, 2 + len));
-      log("", `HELLO        id=${id} proto=${proto} fw="${fw}"`);
+      log("", `HELLO        id=${id} t=${ct} proto=${proto} fw="${fw}"`);
       break;
     }
     case 0x02:
-      log("", `RESET_COLD   id=${id}`);
+      hdrBuf = [];
+      log("", `RESET_COLD   id=${id} t=${ct}`);
       break;
     case 0x03:
-      log("", `RESET_SOFT   id=${id}`);
+      hdrBuf = [];
+      log("", `RESET_SOFT   id=${id} t=${ct}`);
       break;
     case 0x04:
-      log("", `READY        id=${id}`);
+      log("", `READY        id=${id} t=${ct}`);
       break;
-    case 0x05: {  // MODE_UPDATE: F(2) clk_hz(4) proto(1)
-      const F      = ev.getUint16(0, true);
-      const clk_hz = ev.getUint32(2, true);
-      const proto  = ev.getUint8(6);
-      log("", `MODE_UPDATE  id=${id} F=${F} clk=${clk_hz}Hz proto=T=${proto}`);
+    case 0x05: {  // MODE_UPDATE: F(2)
+      const F = ev.getUint16(0, true);
+      log("", `MODE_UPDATE  id=${id} t=${ct} F=${F}`);
       break;
     }
     case 0x06:
-      log("", `IGNORE_1V8   id=${id}`);
+      log("", `IGNORE_1V8   id=${id} t=${ct}`);
       break;
-    case 0x07: {  // APDU_REQUEST: LEN(2) PAYLOAD[LEN]
-      const len  = ev.getUint16(0, true);
-      const apdu = ext.subarray(2, 2 + len);
-      log("", `APDU_REQ     id=${id} [${len}]: ${hex(apdu)}`);
-      break;
-    }
-    case 0x08: {  // APDU_RESPONSE: LEN(2) PAYLOAD[LEN]
-      const len  = ev.getUint16(0, true);
-      const apdu = ext.subarray(2, 2 + len);
-      log("", `APDU_RESP    id=${id} [${len}]: ${hex(apdu)}`);
-      break;
-    }
-    case 0x09: {  // APDU_RESPONSE_INVALID: ERR(1) LEN(2) PAYLOAD[LEN]
-      const err  = ev.getUint8(0);
-      const len  = ev.getUint16(1, true);
-      const apdu = ext.subarray(3, 3 + len);
-      const errS = err === 0x01 ? "PARITY" : err === 0x02 ? "TRUNCATED" : `0x${err.toString(16)}`;
-      log("err", `APDU_INVALID id=${id} err=${errS} [${len}]: ${hex(apdu)}`);
+    case 0x07: {  // RX_BYTE: BYTE(1) VALID(1) — reader → card
+      const byte  = ev.getUint8(0);
+      const valid = ev.getUint8(1);
+      log(valid ? "" : "err",
+          `RX_BYTE      id=${id} t=${ct} ${hex([byte])}${valid ? "" : " PARITY!"}`);
+      if (valid) {
+        hdrBuf.push(byte);
+        if (hdrBuf.length >= 5) {  // full T=0 header: CLA INS P1 P2 P3
+          hdrBuf = [];
+          if (document.getElementById("auto-reject").checked)
+            void sendCardBytes(new Uint8Array([0x6d, 0x00]), "auto: INS not supported");
+        }
+      }
       break;
     }
+    case 0x08: {  // TX_BYTE: BYTE(1) — card → reader
+      const byte = ev.getUint8(0);
+      log("", `TX_BYTE      id=${id} t=${ct} ${hex([byte])}`);
+      break;
+    }
+    case 0x09:
+      log("", `START_CLOCK  id=${id} t=${ct}`);
+      break;
     case 0x0a:
-      log("err", `EVT_OVR_HW   id=${id}`);
+      log("", `STOP_CLOCK   id=${id} t=${ct}`);
       break;
     case 0x0b:
-      log("err", `EVT_RING_LAP id=${id}`);
+      log("err", `OVR_HW       id=${id} t=${ct}`);
       break;
-    case 0x0c: {  // ATR_SET: LEN(2)
+    case 0x0c:
+      log("err", `RING_LAP     id=${id} t=${ct}`);
+      break;
+    case 0x0d: {  // ATR_SET: LEN(2)
       const len = ev.getUint16(0, true);
-      log("", `ATR_SET      id=${id} stored ${len} bytes`);
+      log("", `ATR_SET      id=${id} t=${ct} stored ${len} bytes`);
       break;
     }
     default:
-      log("err", `UNKNOWN      id=${id} type=0x${type.toString(16)}: ${hex(ext)}`);
+      log("err", `UNKNOWN      id=${id} t=${ct} type=0x${type.toString(16)}: ${hex(ext)}`);
   }
 }
 
@@ -158,6 +171,13 @@ function buildLenPayload(payload) {
   new DataView(buf.buffer).setUint16(0, payload.length, true);
   buf.set(payload, 2);
   return buf;
+}
+
+async function sendCardBytes(bytes, label) {
+  if (!dev) return;
+  const cmd = buildCmd(0x01, buildLenPayload(bytes));  // 0x01 SEND_BYTES
+  log("", `OUT SEND_BYTES [${bytes.length}]: ${hex(bytes)}${label ? " (" + label + ")" : ""}`);
+  await dev.transferOut(EP, cmd);
 }
 
 // ── UI handlers ──────────────────────────────────────────────────────────────
@@ -194,11 +214,8 @@ document.getElementById("setatr").onclick = async () => {
   await dev.transferOut(EP, cmd);
 };
 
-document.getElementById("sendapdu").onclick = async () => {
-  if (!dev) return;
+document.getElementById("sendapdu").onclick = () => {
   const apdu = parseHex(document.getElementById("apdu-reply").value);
-  const cmd  = buildCmd(0x01, buildLenPayload(apdu));
-  log("", `OUT APDU_REPLY [${apdu.length}]: ${hex(apdu)}`);
-  await dev.transferOut(EP, cmd);
+  void sendCardBytes(apdu);
 };
 </script>

@@ -69,6 +69,7 @@ static void apdu_reset_state(struct apdu_webusb *aw)
 	aw->cdata = NULL;
 	atomic_clear_bit(&aw->enabled, 0);
 	atomic_clear_bit(&aw->tx_in_flight, 0);
+	k_msgq_purge(&aw->send_q); /* drop stale IN frames so they don't leak into the next session */
 }
 
 /* Re-arm the OUT endpoint for the next host frame. */
@@ -86,6 +87,52 @@ static void apdu_arm_out(struct usbd_class_data *const c_data)
 	}
 }
 
+/* Launch the next queued IN frame if the endpoint is idle. Callable from any
+ * producer (apdu_webusb_send) or from the IN-completion callback; the
+ * tx_in_flight bit guarantees exactly one transfer is ever set up at a time. */
+static void apdu_tx_kick(struct apdu_webusb *aw)
+{
+	struct usbd_class_data *cdata = aw->cdata;
+
+	if (!atomic_get(&aw->enabled) || !cdata) {
+		return;
+	}
+
+	if (atomic_test_and_set_bit(&aw->tx_in_flight, 0)) {
+		return; /* another context already owns the in-flight slot */
+	}
+
+	for (;;) {
+		struct apdu_webusb_send_frame frame;
+
+		while (k_msgq_get(&aw->send_q, &frame, K_NO_WAIT) == 0) {
+			struct net_buf *buf = usbd_ep_buf_alloc(
+				cdata, aw->desc.in_ep.bEndpointAddress, frame.len);
+
+			if (buf) {
+				net_buf_add_mem(buf, frame.data, frame.len);
+				if (frame.len % 64U == 0U) {
+					udc_ep_buf_set_zlp(buf);
+				}
+				if (usbd_ep_enqueue(cdata, buf) == 0) {
+					return; /* launched; its completion kicks the next */
+				}
+				usbd_ep_buf_free(usbd_class_get_ctx(cdata), buf);
+			}
+			/* alloc/enqueue failed: drop this frame, try the next */
+		}
+
+		/* Queue drained: release the slot, then recover the lost-wakeup race
+		 * where a producer enqueued between the last get and this clear. If we
+		 * can't re-acquire, whoever holds it now will drain what's left. */
+		atomic_clear_bit(&aw->tx_in_flight, 0);
+		if (k_msgq_num_used_get(&aw->send_q) == 0 ||
+		    atomic_test_and_set_bit(&aw->tx_in_flight, 0)) {
+			return;
+		}
+	}
+}
+
 static int apdu_request(struct usbd_class_data *const c_data, struct net_buf *const buf, int err)
 {
 	struct apdu_webusb *aw = usbd_class_get_private(c_data);
@@ -93,9 +140,10 @@ static int apdu_request(struct usbd_class_data *const c_data, struct net_buf *co
 	struct udc_buf_info *bi = udc_get_buf_info(buf);
 
 	if (bi->ep == aw->desc.in_ep.bEndpointAddress) {
-		/* our queued send just finished (or failed) -> ready for the next one */
+		/* our queued send just finished (or failed) -> launch the next one */
 		usbd_ep_buf_free(ctx, buf);
 		atomic_clear_bit(&aw->tx_in_flight, 0);
+		apdu_tx_kick(aw);
 		return 0;
 	}
 
@@ -265,37 +313,24 @@ size_t apdu_webusb_recv(struct apdu_webusb *aw, uint8_t *buf, size_t cap)
 
 int apdu_webusb_send(struct apdu_webusb *aw, const uint8_t *frame, size_t len)
 {
-	struct net_buf *buf;
-	size_t n;
+	struct apdu_webusb_send_frame f;
 
 	if (!atomic_get(&aw->enabled) || !aw->cdata) {
 		return -ENODEV;
 	}
 
-	if (atomic_test_and_set_bit(&aw->tx_in_flight, 0)) {
-		return -EBUSY;
+	/* Copy into the queue and let apdu_tx_kick clock it out when the endpoint is
+	 * free, so a frame posted mid-transfer waits instead of being dropped. The
+	 * ZLP flag and actual usbd_ep_* work live in apdu_tx_kick (the single point
+	 * that touches the IN endpoint, from whichever context drains next). */
+	f.len = MIN(len, APDU_WEBUSB_SEND_FRAME_MAX);
+	memcpy(f.data, frame, f.len);
+
+	if (k_msgq_put(&aw->send_q, &f, K_NO_WAIT) != 0) {
+		return -ENOSPC; /* send queue full: bounded drop (host sees the ID gap) */
 	}
 
-	n = MIN(len, APDU_WEBUSB_MAX_FRAME);
-	buf = usbd_ep_buf_alloc(aw->cdata, aw->desc.in_ep.bEndpointAddress, n);
-	if (!buf) {
-		atomic_clear_bit(&aw->tx_in_flight, 0);
-		return -ENOMEM;
-	}
-
-	net_buf_add_mem(buf, frame, n);
-	if (n % 64U == 0U) {
-		/* exact multiple of the endpoint MPS: flag a ZLP so the host's
-		 * read completes on this transfer instead of waiting for more */
-		udc_ep_buf_set_zlp(buf);
-	}
-
-	if (usbd_ep_enqueue(aw->cdata, buf)) {
-		usbd_ep_buf_free(usbd_class_get_ctx(aw->cdata), buf);
-		atomic_clear_bit(&aw->tx_in_flight, 0);
-		return -EIO;
-	}
-
+	apdu_tx_kick(aw);
 	return 0;
 }
 
@@ -316,6 +351,8 @@ int apdu_webusb_init(struct apdu_webusb *aw)
 	apdu_desc_init(aw);
 	k_msgq_init(&aw->recv_q, (char *)aw->recv_buf, sizeof(struct apdu_webusb_frame),
 		   APDU_WEBUSB_RECV_DEPTH);
+	k_msgq_init(&aw->send_q, (char *)aw->send_buf, sizeof(struct apdu_webusb_send_frame),
+		   APDU_WEBUSB_SEND_DEPTH);
 
 	if (idx == 0) {
 		/* One-time device-level bring-up: string descriptors and the

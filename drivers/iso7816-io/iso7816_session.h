@@ -5,7 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <zephyr/kernel.h>  /* k_msgq + k_mutex for the RX/TX split */
+#include <zephyr/kernel.h>       /* k_msgq + k_mutex for the RX/TX split */
+#include <zephyr/drivers/gpio.h> /* gpio_callback for the RST line this session owns */
 
 struct iso7816_io; /* the byte transceiver below (drivers/iso7816-io) */
 
@@ -86,6 +87,7 @@ struct iso7816_session_msg {
     enum iso7816_session_evt type;
     uint8_t  byte;       /* RX_BYTE / TX_BYTE value; ignored otherwise */
     bool     valid;      /* RX_BYTE: parity ok? TX is always true */
+    uint16_t etu;        /* MODE_UPDATE: samples per etu now in effect; else unused */
     uint64_t core_time;  /* CPU counter in 20 MHz ticks (50 ns) */
 };
 
@@ -97,14 +99,28 @@ struct iso7816_session {
     struct iso7816_io *io; /* byte transceiver this session runs on */
     enum iso7816_session_state state;
 
+    /* Reader RST line (PA4). The ISR only tallies rising edges (rejecting runts);
+     * step() consumes them one at a time so a probe+reset pair is never merged.
+     * The callback is embedded so the ISR reaches the session via CONTAINER_OF —
+     * no module-global session pointer. */
+    struct gpio_callback rst_cb;
+    atomic_t rst_edges;       /* rising edges seen so far (ISR-incremented) */
+    uint32_t rst_edges_seen;  /* edges step() has consumed */
+
+    bool     clocking;        /* last observed reader-clock state (START/STOP_CLOCKING) */
+    bool     probe_seen;      /* consumed the reader's 1.8 V class-probe RST this cold start */
+    int64_t  probe_deadline;  /* uptime by which a lone probe edge is abandoned (ms) */
+
     uint8_t atr[33]; /* bytes to reply with on the next reset (ISO 7816-3 caps the ATR at 33) */
     size_t  atr_len;
 
     /* Payload of the event step() just returned (valid until the next step()).
-     * byte/byte_valid apply to RX_BYTE/TX_BYTE; core_time applies to every event
-     * and goes straight into the protocol envelope. */
+     * byte/byte_valid apply to RX_BYTE/TX_BYTE; etu applies to MODE_UPDATE;
+     * core_time applies to every event and goes straight into the protocol
+     * envelope. */
     uint8_t  byte;
     bool     byte_valid;
+    uint16_t etu;
     uint64_t core_time;
 
     /* Event queue — step() posts card-thread events, set_pps posts MODE_UPDATE,
@@ -119,6 +135,10 @@ struct iso7816_session {
      * SEND_BYTES payload (APDU_WEBUSB_MAX_FRAME 512 − 7-byte host envelope). */
     uint8_t tx_pend[505];
     size_t  tx_pend_len;  /* 0 = nothing staged */
+    /* Card-thread scratch: tx_pend is copied here under tx_lock (one small memcpy)
+     * so the actual, longer send runs unlocked — keeps the bridge's send() from
+     * blocking on the card thread's transmit. Card-thread-only, never shared. */
+    uint8_t tx_flush[505];
     /* Guards tx_pend and atr against a torn read. The bridge thread memcpy's a
      * reply in while the card thread (higher priority) may read it out; a plain
      * shared write is unsafe because an interrupt (kernel tick, DMA-done, RST

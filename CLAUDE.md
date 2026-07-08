@@ -25,22 +25,24 @@ App code is layered, not one file. Layer numbers are in each source's header:
 
 | File | Layer | Role |
 |------|-------|------|
-| `src/main.c` | — | entry: `sim_init` + `apdu_webusb_init`, then loops `sim_step`; shell cmd registration |
-| `drivers/usart-spi/spi.c` | 1 | SPI1 slave + DMA: oversample the I/O line (RX ring), drive it (TX) |
-| `src/iso7816.c` | 2 | T=0 codec: waveform ⇄ bytes ⇄ command frames |
-| `src/sim.c` (`card_apdu`) | 3 | card brain — response APDU for a command (currently a `6D 00` stub) |
-| `src/sim.c` | 4 | session FSM: RST → ATR → RX command → reply; owns the RST GPIO (PA4 ISR) |
-| `src/commands.c` | — | bench shell handlers only (PA7 card-present, `send_atr`) |
-| `src/bridge.c` | — | host⇄device protocol framing (`specs/protocol*.md`) |
-| `drivers/apdu-webusb/` | — | WebUSB vendor-class transport (bulk OUT/IN) |
+| `src/main.c` | — | entry: inits `iso7816_io` + `iso7816_session`, then hands the session to `bridge_init` and returns (pumps run on) |
+| `drivers/iso7816-io/iso7816_io_decode.c` | 1 | char/bit decoder: oversampled waveform → framed byte |
+| `drivers/iso7816-io/iso7816_io.c` | 1/2 | SPI1 slave + DMA byte transceiver: oversample the I/O line (RX ring), drive it (TX) |
+| `drivers/iso7816-io/iso7816_session.c` | 2 | session FSM: RST → ATR → relay bytes both ways; owns the RST GPIO (PA4 ISR). Never parses APDUs — a dumb byte relay |
+| `src/proto_encode.c` / `src/proto_decode.c` | — | pure device↔host wire codecs (`specs/protocol*.md`), no hardware/USB |
+| `src/bridge.c` | — | composition root: uplink/downlink pump threads coupling the session ↔ WebUSB |
+| `drivers/apdu-webusb/apdu_webusb.c` | — | WebUSB vendor-class transport (bulk OUT/IN) |
 
 The two `drivers/` dirs are out-of-tree Zephyr modules (see the top-level
 `CMakeLists.txt` `EXTRA_ZEPHYR_MODULES`), not app subdirectories.
 
-Data flow: reader I/O → spi → iso7816 → sim → `card_apdu` → iso7816 → spi → reader.
-sim also mirrors each command/response up to the browser via `bridge_*` →
-`apdu_webusb_emit` (async bulk IN). The browser's OUT packets go to
-`bridge_handle` (HELLO, SET_ATR).
+The device is a dumb byte relay — the browser is the card brain and decides all
+meaning; nothing on-device parses APDUs.
+
+Data flow up: reader I/O → `iso7816_io` → `iso7816_session` → event → bridge
+uplink → `proto_encode` → `apdu_webusb_send` (async bulk IN) → browser.
+Data flow down: browser OUT → `apdu_webusb_recv` → bridge downlink →
+`proto_decode` → session (`send` / `set_atr` / `set_pps`).
 
 ## Hardware Pinout (boards/blackpill_f411ce.overlay)
 
@@ -56,4 +58,4 @@ sim also mirrors each command/response up to the browser via `bridge_*` →
 - `CONFIG_PM=n` / `CONFIG_PM_DEVICE=n` — no clock gating to disturb SPI/DMA timing
 - `CONFIG_STM32_ENABLE_DEBUG_SLEEP_STOP=y` — keeps the debug interface alive
 - `CONFIG_USB_DEVICE_STACK_NEXT=y` — the WebUSB transport uses the new USB stack
-- `CONFIG_SHELL=y` — serial console + bench commands (`card_insert`, `send_atr`, …)
+- `CONFIG_SHELL=y` — serial console + log backend (no app-specific bench commands)

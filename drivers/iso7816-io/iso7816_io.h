@@ -34,6 +34,16 @@
 #define ISO7816_IO_RX_BUF_LEN 4096
 #endif
 
+/* TX waveform scratch, in bytes. send_bytes() encodes the whole message into
+ * this before handing it to DMA, so it bounds what one call can queue: bytes
+ * = ceil((tx_guard_etu + 13*len) * etu_clocks / 8). 65536 covers a full
+ * 505-byte reply (the APDU_WEBUSB frame cap) out past etu_clocks ~= 100; a
+ * slower negotiated etu with a large reply may not fit — send_bytes then
+ * declines to queue it, the same as a dead clock. */
+#ifndef ISO7816_IO_TX_BUF_LEN
+#define ISO7816_IO_TX_BUF_LEN 65536
+#endif
+
 /*
  * One received byte plus when it was framed. core_time is a free-running CPU
  * counter (e.g. DWT CYCCNT) normalized to 20 MHz ticks (50 ns/tick), captured when
@@ -69,6 +79,7 @@ struct iso7816_io {
     int8_t rx_bit; /* next data bit; -1 = hunting start */
     uint8_t rx_acc;
     bool tx_active; /* mid-send: half-duplex, ignore RX  */
+    uint8_t tx_buf[ISO7816_IO_TX_BUF_LEN]; /* send_bytes()'s encoded waveform */
 };
 
 /* Configure SPI1 slave + DMA and latch cfg into `su`. Call once. */
@@ -128,8 +139,10 @@ bool iso7816_io_send_bytes(struct iso7816_io *su, const uint8_t *src, size_t len
 
 /*
  * Busy-wait `etu` etus by counting reader clock edges — for protocol timing
- * that isn't a byte (e.g. pauses around the ATR).
+ * that isn't a byte (e.g. pauses around the ATR). Bounded: returns false if the
+ * reader clock stalls (no edge within SCK_WAIT_TIMEOUT_US) rather than spinning
+ * forever, true once the full span elapsed.
  */
-void iso7816_io_wait_etu(struct iso7816_io *su, int etu);
+bool iso7816_io_wait_etu(struct iso7816_io *su, int etu);
 
 #endif /* ISO7816_IO_H */
