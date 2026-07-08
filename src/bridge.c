@@ -262,13 +262,20 @@ int bridge_init(struct iso7816_session *s)
 
 	k_mutex_init(&encoder_lock);
 
-	k_thread_create(&uplink_thread_data, uplink_stack, UPLINK_STACK_SIZE,
-			 uplink_thread, s, NULL, NULL, UPLINK_PRIO, 0, K_NO_WAIT);
-	k_thread_name_set(&uplink_thread_data, "bridge_uplink");
-
+	/* Downlink first, on purpose: it's higher priority than this (main) thread,
+	 * so creating it with K_NO_WAIT preempts main immediately — but its body
+	 * blocks straight away in apdu_webusb_recv() (K_FOREVER), handing the CPU
+	 * back here to create uplink next. Uplink is a hot loop that NEVER yields
+	 * once running, so if it were created first it would preempt main the same
+	 * way and then never give the CPU back — main would starve before reaching
+	 * this second k_thread_create, and downlink would never be created at all. */
 	k_thread_create(&downlink_thread_data, downlink_stack, DOWNLINK_STACK_SIZE,
 			 downlink_thread, s, NULL, NULL, DOWNLINK_PRIO, 0, K_NO_WAIT);
 	k_thread_name_set(&downlink_thread_data, "bridge_downlink");
+
+	k_thread_create(&uplink_thread_data, uplink_stack, UPLINK_STACK_SIZE,
+			 uplink_thread, s, NULL, NULL, UPLINK_PRIO, 0, K_NO_WAIT);
+	k_thread_name_set(&uplink_thread_data, "bridge_uplink");
 
 	return 0;
 }
