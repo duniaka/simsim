@@ -61,6 +61,10 @@ static struct k_thread downlink_thread_data;
 static struct proto_encoder encoder;
 static struct k_mutex encoder_lock;
 
+/* The one WebUSB interface this app wires up (drivers/apdu-webusb: caller
+ * owns the struct, driver has no state of its own). */
+static struct apdu_webusb apdu_usb;
+
 /* Set by the downlink thread just before it calls iso7816_session_set_pps(),
  * read by the uplink thread when the resulting MODE_UPDATE event comes back
  * off the session queue (which carries no payload of its own). Safe without
@@ -89,7 +93,7 @@ static void encode_and_send(const struct proto_evt *evt, uint64_t core_time)
 	k_mutex_unlock(&encoder_lock);
 
 	if (n) {
-		apdu_webusb_send(buf, n);
+		apdu_webusb_send(&apdu_usb, buf, n);
 	}
 }
 
@@ -176,7 +180,7 @@ static void uplink_thread(void *p1, void *p2, void *p3)
 	bool was_connected = false;
 
 	while (1) {
-		bool connected = apdu_webusb_connected();
+		bool connected = apdu_webusb_connected(&apdu_usb);
 
 		if (connected && !was_connected) {
 			send_hello();
@@ -202,7 +206,7 @@ static void downlink_thread(void *p1, void *p2, void *p3)
 
 	while (1) {
 		uint8_t buf[APDU_WEBUSB_MAX_FRAME];
-		size_t len = apdu_webusb_recv(buf, sizeof(buf));
+		size_t len = apdu_webusb_recv(&apdu_usb, buf, sizeof(buf));
 
 		struct proto_cmd cmd;
 		if (!proto_decode(buf, len, &cmd)) {
@@ -235,10 +239,16 @@ static void downlink_thread(void *p1, void *p2, void *p3)
 
 int bridge_init(struct iso7816_session *s)
 {
-	int ret = apdu_webusb_init();
+	int ret = apdu_webusb_init(&apdu_usb);
 
 	if (ret) {
 		LOG_ERR("apdu_webusb_init failed (%d)", ret);
+		return ret;
+	}
+
+	ret = apdu_webusb_start();
+	if (ret) {
+		LOG_ERR("apdu_webusb_start failed (%d)", ret);
 		return ret;
 	}
 

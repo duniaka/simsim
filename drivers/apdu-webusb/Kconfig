@@ -36,4 +36,15 @@ config APDU_WEBUSB_MAX_POWER
 	  bMaxPower value in the bridge's USB configuration descriptor,
 	  in 2 mA units (100 = 200 mA).
 
+config APDU_WEBUSB_INSTANCES
+	int "Number of WebUSB vendor-class interfaces apdu_webusb can bind"
+	default 1
+	range 1 4
+	help
+	  Compile-time bound on how many apdu_webusb_init() calls can succeed.
+	  Each instance is its own bulk OUT + bulk IN interface added to the
+	  same USB device/configuration (Zephyr's USBD stack renumbers
+	  interface and endpoint numbers automatically once every instance is
+	  registered) — bump this if the app wires up more than one.
+
 endif # USB_DEVICE_STACK_NEXT

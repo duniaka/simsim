@@ -16,6 +16,15 @@
  * packet (or the transfer filling) IS the reassembly; the only thing we add
  * by hand is a ZLP when an outgoing frame's length lands exactly on a 64-byte
  * boundary, since otherwise the host's read would keep waiting for more.
+ *
+ * Multi-instance: every apdu_webusb_init() call claims one of the
+ * CONFIG_APDU_WEBUSB_INSTANCES class slots defined below and binds the
+ * caller's struct apdu_webusb as that slot's private data
+ * (usbd_class_get_private()) — every callback below reads/writes the
+ * caller's struct, never a module-level global, so instances never share
+ * state. The slots themselves must exist at compile time (Zephyr plants each
+ * USBD_DEFINE_CLASS instance in a linker-iterable section), which is why the
+ * count is a Kconfig, not a runtime parameter.
  */
 #include "apdu_webusb.h"
 
@@ -26,14 +35,21 @@
 #include <zephyr/drivers/usb/udc.h>
 #include <zephyr/net_buf.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/util.h>
 #include <zephyr/logging/log.h>
 
 LOG_MODULE_REGISTER(apdu_webusb, LOG_LEVEL_INF);
 
-/* ---- device, strings, configuration ---------------------------------- */
-
-/* VID/PID/strings/power are all Kconfig (drivers/apdu-webusb/Kconfig) — no
- * app-specific value belongs hardcoded in this driver. */
+/* ---- device, strings, configuration ------------------------------------
+ *
+ * Shared by every interface instance apdu_webusb_init() binds: there is one
+ * physical OTG_FS peripheral, so exactly one USBD device context, one set of
+ * string descriptors and one configuration exist, no matter how many vendor
+ * interfaces ride on top of it.
+ *
+ * VID/PID/strings/power are all Kconfig (drivers/apdu-webusb/Kconfig) — no
+ * app-specific value belongs hardcoded in this driver.
+ */
 USBD_DEVICE_DEFINE(webusb_ctx, DEVICE_DT_GET(DT_NODELABEL(zephyr_udc0)),
 		   CONFIG_APDU_WEBUSB_VID, CONFIG_APDU_WEBUSB_PID);
 
@@ -45,89 +61,21 @@ USBD_DESC_CONFIG_DEFINE(webusb_cfg_desc, CONFIG_APDU_WEBUSB_CONFIG_STRING);
 USBD_CONFIGURATION_DEFINE(webusb_fs_config, USB_SCD_SELF_POWERED,
 			  CONFIG_APDU_WEBUSB_MAX_POWER, &webusb_cfg_desc);
 
-/* ---- bulk APDU vendor function --------------------------------------- */
+/* ---- bulk APDU vendor function (per-instance state lives in the caller's
+ * struct apdu_webusb; see apdu_webusb.h) --------------------------------- */
 
-struct apdu_desc {
-	struct usb_if_descriptor if0;
-	struct usb_ep_descriptor out_ep;
-	struct usb_ep_descriptor in_ep;
-	struct usb_desc_header nil_desc;
-};
-
-static struct apdu_desc apdu_desc = {
-	.if0 = {
-		.bLength = sizeof(struct usb_if_descriptor),
-		.bDescriptorType = USB_DESC_INTERFACE,
-		.bInterfaceNumber = 0,
-		.bAlternateSetting = 0,
-		.bNumEndpoints = 2,
-		.bInterfaceClass = USB_BCC_VENDOR,
-		.iInterface = 0,
-	},
-	.out_ep = {
-		.bLength = sizeof(struct usb_ep_descriptor),
-		.bDescriptorType = USB_DESC_ENDPOINT,
-		.bEndpointAddress = 0x01,
-		.bmAttributes = USB_EP_TYPE_BULK,
-		.wMaxPacketSize = sys_cpu_to_le16(64U),
-	},
-	.in_ep = {
-		.bLength = sizeof(struct usb_ep_descriptor),
-		.bDescriptorType = USB_DESC_ENDPOINT,
-		.bEndpointAddress = 0x81,
-		.bmAttributes = USB_EP_TYPE_BULK,
-		.wMaxPacketSize = sys_cpu_to_le16(64U),
-	},
-	.nil_desc = { .bLength = 0, .bDescriptorType = 0 },
-};
-
-static const struct usb_desc_header *apdu_fs_desc[] = {
-	(struct usb_desc_header *)&apdu_desc.if0,
-	(struct usb_desc_header *)&apdu_desc.in_ep,
-	(struct usb_desc_header *)&apdu_desc.out_ep,
-	(struct usb_desc_header *)&apdu_desc.nil_desc,
-};
-
-/* Host frame reassembled by the OUT completion below, queued for
- * apdu_webusb_recv() to dequeue on the bridge thread. Depth 4 gives the
- * bridge thread headroom to fall behind by a few frames without the USB IRQ
- * side stalling. */
-struct apdu_webusb_frame {
-	uint16_t len;
-	uint8_t data[APDU_WEBUSB_MAX_FRAME];
-};
-
-#define APDU_WEBUSB_RECV_DEPTH 4
-
-K_MSGQ_DEFINE(apdu_recv_q, sizeof(struct apdu_webusb_frame), APDU_WEBUSB_RECV_DEPTH, 4);
-
-static atomic_t usb_enabled;   /* interface enabled (see apdu_webusb_connected) */
-static atomic_t tx_in_flight;  /* one apdu_webusb_send() in flight at a time */
-static struct usbd_class_data *apdu_cdata;  /* set on enable, for send()/re-arm */
-
-static void apdu_reset_state(void)
+static void apdu_reset_state(struct apdu_webusb *aw)
 {
-	apdu_cdata = NULL;
-	atomic_clear_bit(&usb_enabled, 0);
-	atomic_clear_bit(&tx_in_flight, 0);
-}
-
-static void apdu_usbd_msg_cb(struct usbd_context *const ctx,
-			    const struct usbd_msg *const msg)
-{
-	ARG_UNUSED(ctx);
-
-	/* Suspend/VBUS-removed do not always route through the class disable()
-	 * callback below, so clear connection state here too. */
-	if (msg->type == USBD_MSG_SUSPEND || msg->type == USBD_MSG_VBUS_REMOVED) {
-		apdu_reset_state();
-	}
+	aw->cdata = NULL;
+	atomic_clear_bit(&aw->enabled, 0);
+	atomic_clear_bit(&aw->tx_in_flight, 0);
 }
 
 /* Re-arm the OUT endpoint for the next host frame. */
 static void apdu_arm_out(struct usbd_class_data *const c_data)
 {
-	struct net_buf *buf = usbd_ep_buf_alloc(c_data, apdu_desc.out_ep.bEndpointAddress,
+	struct apdu_webusb *aw = usbd_class_get_private(c_data);
+	struct net_buf *buf = usbd_ep_buf_alloc(c_data, aw->desc.out_ep.bEndpointAddress,
 						APDU_WEBUSB_MAX_FRAME);
 
 	if (!buf || usbd_ep_enqueue(c_data, buf)) {
@@ -140,31 +88,32 @@ static void apdu_arm_out(struct usbd_class_data *const c_data)
 
 static int apdu_request(struct usbd_class_data *const c_data, struct net_buf *const buf, int err)
 {
+	struct apdu_webusb *aw = usbd_class_get_private(c_data);
 	struct usbd_context *ctx = usbd_class_get_ctx(c_data);
 	struct udc_buf_info *bi = udc_get_buf_info(buf);
 
-	if (bi->ep == apdu_desc.in_ep.bEndpointAddress) {
+	if (bi->ep == aw->desc.in_ep.bEndpointAddress) {
 		/* our queued send just finished (or failed) -> ready for the next one */
 		usbd_ep_buf_free(ctx, buf);
-		atomic_clear_bit(&tx_in_flight, 0);
+		atomic_clear_bit(&aw->tx_in_flight, 0);
 		return 0;
 	}
 
 	/* OUT completion: reassembled host frame, unless the transfer errored
 	 * or the interface was torn down mid-flight. */
-	if (!err && atomic_get(&usb_enabled)) {
+	if (!err && atomic_get(&aw->enabled)) {
 		struct apdu_webusb_frame frame = {
 			.len = MIN(buf->len, APDU_WEBUSB_MAX_FRAME),
 		};
 
 		memcpy(frame.data, buf->data, frame.len);
-		if (k_msgq_put(&apdu_recv_q, &frame, K_NO_WAIT)) {
+		if (k_msgq_put(&aw->recv_q, &frame, K_NO_WAIT)) {
 			LOG_WRN("recv queue full, dropping a host frame");
 		}
 	}
 	usbd_ep_buf_free(ctx, buf);
 
-	if (atomic_get(&usb_enabled)) {
+	if (atomic_get(&aw->enabled)) {
 		apdu_arm_out(c_data);
 	}
 
@@ -173,26 +122,28 @@ static int apdu_request(struct usbd_class_data *const c_data, struct net_buf *co
 
 static void apdu_enable(struct usbd_class_data *const c_data)
 {
-	if (atomic_test_and_set_bit(&usb_enabled, 0)) {
+	struct apdu_webusb *aw = usbd_class_get_private(c_data);
+
+	if (atomic_test_and_set_bit(&aw->enabled, 0)) {
 		return;
 	}
 
-	apdu_cdata = c_data;
+	aw->cdata = c_data;
 	apdu_arm_out(c_data);
 }
 
 static void apdu_disable(struct usbd_class_data *const c_data)
 {
-	ARG_UNUSED(c_data);
-	apdu_reset_state();
+	apdu_reset_state(usbd_class_get_private(c_data));
 }
 
 static void *apdu_get_desc(struct usbd_class_data *const c_data,
 			   const enum usbd_speed speed)
 {
-	ARG_UNUSED(c_data);
+	struct apdu_webusb *aw = usbd_class_get_private(c_data);
+
 	ARG_UNUSED(speed);
-	return apdu_fs_desc;
+	return aw->fs_desc;
 }
 
 static int apdu_class_init(struct usbd_class_data *c_data)
@@ -209,44 +160,126 @@ static struct usbd_class_api apdu_api = {
 	.init = apdu_class_init,
 };
 
-USBD_DEFINE_CLASS(apdu_webusb, &apdu_api, NULL, NULL);
+/* ---- compile-time pool of instance slots --------------------------------
+ *
+ * USBD_DEFINE_CLASS plants each name in a linker-iterable section, so the
+ * pool size is fixed at build time by CONFIG_APDU_WEBUSB_INSTANCES. Each
+ * slot starts with .priv = NULL and apdu_webusb_init() binds it to a caller's
+ * struct apdu_webusb (see apdu_get_desc() above, which reads that struct's
+ * own desc/fs_desc — no slot-local descriptor storage is needed here).
+ *
+ * USBD_DEFINE_CLASS pastes `class_name##_fs` internally, so its argument must
+ * already be a bare identifier token by the time it gets there — an argument
+ * used next to ## is never macro-expanded first. So the numeric paste has to
+ * happen here, in this macro's own body (matching loopback.c), not through a
+ * callable helper macro.
+ */
+#define APDU_DEFINE_SLOT(i, _) USBD_DEFINE_CLASS(apdu_webusb_slot_##i, &apdu_api, NULL, NULL)
+
+LISTIFY(CONFIG_APDU_WEBUSB_INSTANCES, APDU_DEFINE_SLOT, (;));
+
+#define APDU_SLOT_PTR(i, _) &apdu_webusb_slot_##i
+
+static struct usbd_class_data *const apdu_slots[] = {
+	LISTIFY(CONFIG_APDU_WEBUSB_INSTANCES, APDU_SLOT_PTR, (,))
+};
+
+/* How many of apdu_slots[] are bound to a caller's struct apdu_webusb so far;
+ * also drives the device-wide message callback below, which must reset every
+ * bound instance, not just one. */
+static size_t apdu_slots_used;
+
+static void apdu_usbd_msg_cb(struct usbd_context *const ctx,
+			    const struct usbd_msg *const msg)
+{
+	ARG_UNUSED(ctx);
+
+	/* Suspend/VBUS-removed do not always route through the class disable()
+	 * callback above, so clear connection state here too, for every
+	 * instance currently bound. */
+	if (msg->type == USBD_MSG_SUSPEND || msg->type == USBD_MSG_VBUS_REMOVED) {
+		for (size_t i = 0; i < apdu_slots_used; i++) {
+			apdu_reset_state(usbd_class_get_private(apdu_slots[i]));
+		}
+	}
+}
+
+/* Fill in aw->desc from the fixed vendor-bulk template and point aw->fs_desc
+ * at aw's own copy. bInterfaceNumber and both endpoint addresses below are
+ * placeholders: Zephyr's USBD stack overwrites them in place once every
+ * instance is registered (usbd_init(), by way of apdu_webusb_start()), so
+ * every instance can start from the same template without colliding. */
+static void apdu_desc_init(struct apdu_webusb *aw)
+{
+	aw->desc = (struct apdu_webusb_desc){
+		.if0 = {
+			.bLength = sizeof(struct usb_if_descriptor),
+			.bDescriptorType = USB_DESC_INTERFACE,
+			.bInterfaceNumber = 0,
+			.bAlternateSetting = 0,
+			.bNumEndpoints = 2,
+			.bInterfaceClass = USB_BCC_VENDOR,
+			.iInterface = 0,
+		},
+		.out_ep = {
+			.bLength = sizeof(struct usb_ep_descriptor),
+			.bDescriptorType = USB_DESC_ENDPOINT,
+			.bEndpointAddress = 0x01,
+			.bmAttributes = USB_EP_TYPE_BULK,
+			.wMaxPacketSize = sys_cpu_to_le16(64U),
+		},
+		.in_ep = {
+			.bLength = sizeof(struct usb_ep_descriptor),
+			.bDescriptorType = USB_DESC_ENDPOINT,
+			.bEndpointAddress = 0x81,
+			.bmAttributes = USB_EP_TYPE_BULK,
+			.wMaxPacketSize = sys_cpu_to_le16(64U),
+		},
+		.nil_desc = { .bLength = 0, .bDescriptorType = 0 },
+	};
+
+	aw->fs_desc[0] = (const struct usb_desc_header *)&aw->desc.if0;
+	aw->fs_desc[1] = (const struct usb_desc_header *)&aw->desc.in_ep;
+	aw->fs_desc[2] = (const struct usb_desc_header *)&aw->desc.out_ep;
+	aw->fs_desc[3] = (const struct usb_desc_header *)&aw->desc.nil_desc;
+}
 
 /* ---- public API -------------------------------------------------------- */
 
-bool apdu_webusb_connected(void)
+bool apdu_webusb_connected(const struct apdu_webusb *aw)
 {
-	return atomic_get(&usb_enabled) != 0;
+	return atomic_get(&aw->enabled) != 0;
 }
 
-size_t apdu_webusb_recv(uint8_t *buf, size_t cap)
+size_t apdu_webusb_recv(struct apdu_webusb *aw, uint8_t *buf, size_t cap)
 {
 	struct apdu_webusb_frame frame;
 	size_t n;
 
-	k_msgq_get(&apdu_recv_q, &frame, K_FOREVER);
+	k_msgq_get(&aw->recv_q, &frame, K_FOREVER);
 
 	n = MIN(frame.len, cap);
 	memcpy(buf, frame.data, n);
 	return n;
 }
 
-int apdu_webusb_send(const uint8_t *frame, size_t len)
+int apdu_webusb_send(struct apdu_webusb *aw, const uint8_t *frame, size_t len)
 {
 	struct net_buf *buf;
 	size_t n;
 
-	if (!atomic_get(&usb_enabled) || !apdu_cdata) {
+	if (!atomic_get(&aw->enabled) || !aw->cdata) {
 		return -ENODEV;
 	}
 
-	if (atomic_test_and_set_bit(&tx_in_flight, 0)) {
+	if (atomic_test_and_set_bit(&aw->tx_in_flight, 0)) {
 		return -EBUSY;
 	}
 
 	n = MIN(len, APDU_WEBUSB_MAX_FRAME);
-	buf = usbd_ep_buf_alloc(apdu_cdata, apdu_desc.in_ep.bEndpointAddress, n);
+	buf = usbd_ep_buf_alloc(aw->cdata, aw->desc.in_ep.bEndpointAddress, n);
 	if (!buf) {
-		atomic_clear_bit(&tx_in_flight, 0);
+		atomic_clear_bit(&aw->tx_in_flight, 0);
 		return -ENOMEM;
 	}
 
@@ -257,9 +290,9 @@ int apdu_webusb_send(const uint8_t *frame, size_t len)
 		udc_ep_buf_set_zlp(buf);
 	}
 
-	if (usbd_ep_enqueue(apdu_cdata, buf)) {
-		usbd_ep_buf_free(usbd_class_get_ctx(apdu_cdata), buf);
-		atomic_clear_bit(&tx_in_flight, 0);
+	if (usbd_ep_enqueue(aw->cdata, buf)) {
+		usbd_ep_buf_free(usbd_class_get_ctx(aw->cdata), buf);
+		atomic_clear_bit(&aw->tx_in_flight, 0);
 		return -EIO;
 	}
 
@@ -268,38 +301,65 @@ int apdu_webusb_send(const uint8_t *frame, size_t len)
 
 /* ---- bring-up -------------------------------------------------------- */
 
-int apdu_webusb_init(void)
+int apdu_webusb_init(struct apdu_webusb *aw)
+{
+	size_t idx = apdu_slots_used;
+	int err;
+
+	if (idx >= ARRAY_SIZE(apdu_slots)) {
+		LOG_ERR("no free apdu_webusb slot (CONFIG_APDU_WEBUSB_INSTANCES=%d)",
+			CONFIG_APDU_WEBUSB_INSTANCES);
+		return -ENOSPC;
+	}
+
+	memset(aw, 0, sizeof(*aw));
+	apdu_desc_init(aw);
+	k_msgq_init(&aw->recv_q, (char *)aw->recv_buf, sizeof(struct apdu_webusb_frame),
+		   APDU_WEBUSB_RECV_DEPTH);
+
+	if (idx == 0) {
+		/* One-time device-level bring-up: string descriptors and the
+		 * configuration exist once no matter how many instances follow. */
+		err = usbd_add_descriptor(&webusb_ctx, &webusb_lang);
+		err = err ?: usbd_add_descriptor(&webusb_ctx, &webusb_mfr);
+		err = err ?: usbd_add_descriptor(&webusb_ctx, &webusb_product);
+		if (err) {
+			LOG_ERR("string descriptors failed (%d)", err);
+			return err;
+		}
+
+		err = usbd_add_configuration(&webusb_ctx, USBD_SPEED_FS, &webusb_fs_config);
+		if (err) {
+			LOG_ERR("add configuration failed (%d)", err);
+			return err;
+		}
+
+		err = usbd_msg_register_cb(&webusb_ctx, apdu_usbd_msg_cb);
+		if (err) {
+			LOG_ERR("msg cb register failed (%d)", err);
+			return err;
+		}
+	}
+
+	apdu_slots[idx]->priv = aw;
+
+	err = usbd_register_class(&webusb_ctx, apdu_slots[idx]->name, USBD_SPEED_FS, 1);
+	if (err) {
+		LOG_ERR("register class failed (%d)", err);
+		apdu_slots[idx]->priv = NULL;
+		return err;
+	}
+
+	apdu_slots_used++;
+	return 0;
+}
+
+int apdu_webusb_start(void)
 {
 	int err;
 
-	err = usbd_add_descriptor(&webusb_ctx, &webusb_lang);
-	err = err ?: usbd_add_descriptor(&webusb_ctx, &webusb_mfr);
-	err = err ?: usbd_add_descriptor(&webusb_ctx, &webusb_product);
-	if (err) {
-		LOG_ERR("string descriptors failed (%d)", err);
-		return err;
-	}
-
-	err = usbd_add_configuration(&webusb_ctx, USBD_SPEED_FS, &webusb_fs_config);
-	if (err) {
-		LOG_ERR("add configuration failed (%d)", err);
-		return err;
-	}
-
-	err = usbd_register_class(&webusb_ctx, "apdu_webusb", USBD_SPEED_FS, 1);
-	if (err) {
-		LOG_ERR("register class failed (%d)", err);
-		return err;
-	}
-
 	usbd_device_set_code_triple(&webusb_ctx, USBD_SPEED_FS, 0, 0, 0);
 	usbd_self_powered(&webusb_ctx, true);
-
-	err = usbd_msg_register_cb(&webusb_ctx, apdu_usbd_msg_cb);
-	if (err) {
-		LOG_ERR("msg cb register failed (%d)", err);
-		return err;
-	}
 
 	err = usbd_init(&webusb_ctx);
 	if (err) {
@@ -313,6 +373,6 @@ int apdu_webusb_init(void)
 		return err;
 	}
 
-	LOG_INF("WebUSB APDU bridge ready");
+	LOG_INF("WebUSB APDU bridge ready (%u interface(s))", (unsigned)apdu_slots_used);
 	return 0;
 }

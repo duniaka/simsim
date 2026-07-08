@@ -45,8 +45,10 @@ struct iso7816_session; /* the card session this bridge relays (drivers/iso7816-
  *     header says these are bridge-level acks) — plus mapping each
  *     iso7816_session_evt to its protocol TYPE.
  *
- * Singleton, like apdu_webusb: there is one USB peripheral and one session, so a
- * per-instance handle would be fiction. State (encoder, buffers, thread objects)
+ * Singleton: this app wires up exactly one card session and one apdu_webusb
+ * interface (a static struct apdu_webusb in the .c — see apdu_webusb.h for why
+ * that driver is caller-owned but still build-time-bounded), so a per-instance
+ * bridge handle would be fiction. State (encoder, buffers, thread objects)
  * lives in the .c. Board/VID/PID and FW_VERSION (the HELLO string) stay there too.
  */
 
