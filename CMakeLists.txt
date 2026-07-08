@@ -28,7 +28,7 @@ target_sources(app PRIVATE
   src/bridge.c
   src/proto_encode.c
   src/proto_decode.c
-  src/commands.c)
+  src/card_presence.c)
 target_include_directories(app PRIVATE src)
 
 # Firmware version for the HELLO frame (specs/protocol.md).

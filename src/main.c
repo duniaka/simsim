@@ -22,6 +22,7 @@
 #include <iso7816_session.h>
 
 #include "bridge.h"
+#include "card_presence.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
@@ -47,6 +48,7 @@ int main(void)
 	 * RST line and latches the power-on ATR, parks in WAIT_RST). */
 	iso7816_io_init(&io, &io_cfg);
 	iso7816_session_init(&session, &io);
+	card_presence_init();
 
 	/* Bring up WebUSB and spawn the uplink/downlink pumps. After this returns
 	 * the bridge runs on its own — main has nothing left to tick. */

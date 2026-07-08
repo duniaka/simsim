@@ -29,4 +29,14 @@
 			label = "Card Present";
 		};
 	};
+
+	card_btn: card-btn {
+		compatible = "gpio-keys";
+		card_btn_pin: card-btn-pin {
+			/* Shorts to GND when pressed; internal pull-up gives the
+			 * idle (released) state. */
+			gpios = <&gpioa 0 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+			label = "Card Present Button";
+		};
+	};
 };
