@@ -29,7 +29,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 /* Power-on line timing (ISO 7816-3 defaults; the reader renegotiates via PPS,
  * after which the bridge feeds a new etu down through set_pps). */
 #define ETU_CLOCKS_DEFAULT 372 /* Fi/Di = 372/1, reader clocks per bit */
-#define TX_GUARD_ETU       2   /* idle etus before we start driving a reply */
+#define TX_GUARD_ETU       10  /* idle etus before we start driving a reply */
 
 /* Caller-owned handles for the wire stack. Static (not on main's stack): the
  * bridge's pump threads keep using them after main returns. Zeroed by BSS, then
