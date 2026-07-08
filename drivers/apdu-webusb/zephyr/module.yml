@@ -1,3 +1,4 @@
 name: apdu-webusb
 build:
   cmake: .
+  kconfig: Kconfig

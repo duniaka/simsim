@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+
+if USB_DEVICE_STACK_NEXT
+
+config APDU_WEBUSB_VID
+	hex "APDU WebUSB bridge USB Vendor ID"
+	default 0x2fe3
+	help
+	  USB Vendor ID advertised by the APDU WebUSB bridge interface. The
+	  default (0x2fe3) is the Zephyr Project sample VID — use your own
+	  before shipping outside Zephyr samples.
+
+config APDU_WEBUSB_PID
+	hex "APDU WebUSB bridge USB Product ID"
+	default 0x000a
+	help
+	  USB Product ID advertised by the APDU WebUSB bridge interface.
+
+config APDU_WEBUSB_MANUFACTURER
+	string "APDU WebUSB bridge manufacturer string"
+	default "simsim"
+
+config APDU_WEBUSB_PRODUCT
+	string "APDU WebUSB bridge product string"
+	default "APDU bridge"
+
+config APDU_WEBUSB_CONFIG_STRING
+	string "APDU WebUSB bridge USB configuration descriptor string"
+	default "APDU bridge config"
+
+config APDU_WEBUSB_MAX_POWER
+	int "APDU WebUSB bridge bMaxPower value (2 mA units)"
+	default 100
+	range 0 250
+	help
+	  bMaxPower value in the bridge's USB configuration descriptor,
+	  in 2 mA units (100 = 200 mA).
+
+endif # USB_DEVICE_STACK_NEXT
