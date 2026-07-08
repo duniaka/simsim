@@ -32,15 +32,40 @@ static void btn_isr(const struct device *port, struct gpio_callback *cb, uint32_
 	ARG_UNUSED(cb);
 	ARG_UNUSED(pins);
 
-	apply(gpio_pin_get_dt(&btn) > 0);
+	bool pressed = gpio_pin_get_dt(&btn) > 0;
+
+	LOG_INF("button %s -> pres %s", pressed ? "pressed" : "released",
+		pressed ? "floating" : "gnd");
+	apply(pressed);
 }
 
 void card_presence_init(void)
 {
-	gpio_pin_configure_dt(&btn, GPIO_INPUT);
-	gpio_pin_interrupt_configure_dt(&btn, GPIO_INT_EDGE_BOTH);
-	gpio_init_callback(&btn_cb, btn_isr, BIT(btn.pin));
-	gpio_add_callback(btn.port, &btn_cb);
+	int ret;
 
-	apply(gpio_pin_get_dt(&btn) > 0); /* sync PA7 to whatever the button reads at boot */
+	/* Pull explicitly at configure time (like rst_spec's GPIO_PULL_DOWN in
+	 * iso7816_session.c) rather than trusting a DT-encoded pull flag — the
+	 * button has no external pull, so this is load-bearing for the idle-high
+	 * (released) read. */
+	ret = gpio_pin_configure_dt(&btn, GPIO_INPUT | GPIO_PULL_UP);
+	if (ret) {
+		LOG_ERR("card_btn configure failed (%d)", ret);
+	}
+
+	ret = gpio_pin_interrupt_configure_dt(&btn, GPIO_INT_EDGE_BOTH);
+	if (ret) {
+		LOG_ERR("card_btn interrupt configure failed (%d)", ret);
+	}
+
+	gpio_init_callback(&btn_cb, btn_isr, BIT(btn.pin));
+	ret = gpio_add_callback(btn.port, &btn_cb);
+	if (ret) {
+		LOG_ERR("card_btn add_callback failed (%d)", ret);
+	}
+
+	bool pressed = gpio_pin_get_dt(&btn) > 0;
+
+	LOG_INF("card_presence init: button reads %s -> pres %s",
+		pressed ? "pressed" : "released", pressed ? "floating" : "gnd");
+	apply(pressed); /* sync PA7 to whatever the button reads at boot */
 }

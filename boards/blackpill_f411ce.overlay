@@ -33,9 +33,10 @@
 	card_btn: card-btn {
 		compatible = "gpio-keys";
 		card_btn_pin: card-btn-pin {
-			/* Shorts to GND when pressed; internal pull-up gives the
+			/* No external pull; card_presence.c configures the internal
+			 * pull-up explicitly (like rst_spec's GPIO_PULL_DOWN) for the
 			 * idle (released) state. */
-			gpios = <&gpioa 0 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+			gpios = <&gpioa 0 GPIO_ACTIVE_LOW>;
 			label = "Card Present Button";
 		};
 	};
