@@ -1,106 +1,256 @@
-/* Host <-> device protocol bridge (see bridge.h). Sits between the WebUSB
- * transport (drivers/apdu-webusb) and the card/SPI side (sim.c): parses host
- * command frames, builds device event frames, per specs/protocol*.md.
- *
- * Host commands: HELLO + SET_ATR/ATR_SET (other TYPEs get no reply). Device
- * events also include APDU_REQUEST/RESPONSE, emitted from the card side (sim.c). */
+/* Host <-> device bridge (see bridge.h for the architecture this implements).
+ * Composition root only: owns the two pump threads, the outbound frame-ID
+ * counter, and the value-level checks the codecs deliberately skip. */
 #include "bridge.h"
 
 #include <string.h>
+
 #include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
 #include <zephyr/sys/util.h>
-#include <zephyr/sys/byteorder.h>
+
+#include <apdu_webusb.h>
+#include <iso7816_session.h>
+
+#include "proto_decode.h"
+#include "proto_encode.h"
+
+LOG_MODULE_REGISTER(bridge, LOG_LEVEL_INF);
 
 #ifndef FW_VERSION
-#define FW_VERSION "unknown"   /* CMake injects `git describe` */
+#define FW_VERSION "unknown" /* CMake injects `git describe`; see CMakeLists.txt */
 #endif
 #define PROTO_VER 1
 
-#define CMD_SET_ATR 0x03       /* host -> device TYPE */
-#define EVT_HELLO   0x01       /* device -> host TYPE */
-#define EVT_APDU_REQUEST  0x07
-#define EVT_APDU_RESPONSE 0x08
-#define EVT_ATR_SET 0x0C
+/* specs/protocol.md TYPE bytes for the frames this file builds directly
+ * (HELLO, ATR_SET) or maps a session event onto. */
+enum {
+	EVT_HELLO          = 0x01,
+	EVT_RESET_COLD     = 0x02,
+	EVT_RESET_SOFT     = 0x03,
+	EVT_READY          = 0x04,
+	EVT_MODE_UPDATE    = 0x05,
+	EVT_IGNORE_1V8     = 0x06,
+	EVT_RX_BYTE        = 0x07,
+	EVT_TX_BYTE        = 0x08,
+	EVT_START_CLOCKING = 0x09,
+	EVT_STOP_CLOCKING  = 0x0A,
+	EVT_OVR_HW         = 0x0B,
+	EVT_RING_LAP       = 0x0C,
+	EVT_ATR_SET        = 0x0D,
+};
 
-#define ENV_LEN 21             /* device->host envelope: ID(4) UART_TIME(8) CORE_TIME(8) TYPE(1) */
+#define ETU_MIN 16  /* protocol-client.md SET_MODE range */
+#define ETU_MAX 512
+#define ATR_MAX 33  /* ISO 7816-3 caps the ATR at 33 bytes */
 
-/* ponytail: single USB-callback writer + one main-thread reader (sim.c); a
- * torn ATR would cost one bad reset. Add a lock if the reader path runs hot. */
-static uint8_t atr_buf[64] = { 0x3B, 0x8E, 0x80, 0x1F, 0x02, 0x80, 0x31, 0xE0,
-			       0x73, 0xFE, 0x21, 0x1B, 0x66, 0xD0, 0x02, 0x40,
-			       0x10, 0x15, 0x00, 0x04 };
-static size_t   atr_len = 20;
-static uint32_t evt_id;
+#define UPLINK_STACK_SIZE   1024
+#define DOWNLINK_STACK_SIZE 1024
+#define UPLINK_PRIO   K_PRIO_PREEMPT(1)  /* card timing: as close to the top as this app gets */
+#define DOWNLINK_PRIO K_PRIO_PREEMPT(10) /* blocks at 0% CPU; never contends for the wire */
 
-const uint8_t *bridge_atr(size_t *len)
+K_THREAD_STACK_DEFINE(uplink_stack, UPLINK_STACK_SIZE);
+K_THREAD_STACK_DEFINE(downlink_stack, DOWNLINK_STACK_SIZE);
+static struct k_thread uplink_thread_data;
+static struct k_thread downlink_thread_data;
+
+/* Frame-ID counter + its lock: both pumps encode (uplink for wire events and
+ * HELLO, downlink for the ATR_SET ack), so next_id is shared state. The lock
+ * is held only across one proto_encode() call — bounded, like the session's
+ * own tx_lock — so it can't turn the uplink loop into a real block. */
+static struct proto_encoder encoder;
+static struct k_mutex encoder_lock;
+
+/* Set by the downlink thread just before it calls iso7816_session_set_pps(),
+ * read by the uplink thread when the resulting MODE_UPDATE event comes back
+ * off the session queue (which carries no payload of its own). Safe without
+ * an extra lock: the write always happens-before the event is enqueued, and
+ * the msgq's own synchronization carries that ordering to the reader. */
+static uint16_t current_etu = 372;
+
+static uint64_t core_time_now(void)
 {
-	*len = atr_len;
-	return atr_buf;
+	/* Normalize the CPU cycle counter to 20 MHz ticks (50 ns/tick), the one
+	 * timeline the protocol uses (specs/protocol.md). k_cyc_to_ns_floor64
+	 * already knows the real core clock, so this holds regardless of board
+	 * clock config. Only for bridge-level frames (HELLO, ATR_SET) — wire
+	 * events use the stamp the session captured at post time instead. */
+	return k_cyc_to_ns_floor64(k_cycle_get_32()) / 50;
 }
 
-/* Write the device->host envelope for `type`; returns bytes written (ENV_LEN). */
-static size_t put_envelope(uint8_t *p, uint8_t type)
+static void encode_and_send(const struct proto_evt *evt, uint64_t core_time)
 {
-	sys_put_le32(evt_id++, p);
-	sys_put_le64(0, p + 4);                          /* UART_TIME: no SPI clock yet */
-	sys_put_le64((uint64_t)k_cycle_get_32(), p + 12); /* CORE_TIME (32-bit, widen if wrap matters) */
-	p[20] = type;
-	return ENV_LEN;
+	struct proto_env env = { .core_time = core_time };
+	uint8_t buf[APDU_WEBUSB_MAX_FRAME];
+	size_t n;
+
+	k_mutex_lock(&encoder_lock, K_FOREVER);
+	n = proto_encode(&encoder, &env, evt, buf, sizeof(buf));
+	k_mutex_unlock(&encoder_lock);
+
+	if (n) {
+		apdu_webusb_send(buf, n);
+	}
 }
 
-/* Envelope + LEN(uint16) + APDU payload, shared by the two APDU_* events. */
-static size_t put_apdu_evt(uint8_t *buf, size_t cap, uint8_t type,
-			   const uint8_t *apdu, size_t len)
+static void send_hello(void)
 {
-	if (cap < ENV_LEN + 2)
-		return 0;
-	len = MIN(len, cap - (ENV_LEN + 2));     /* clamp payload to the buffer */
-	size_t n = put_envelope(buf, type);
-	sys_put_le16(len, buf + n);
-	memcpy(buf + n + 2, apdu, len);
-	return n + 2 + len;
+	struct proto_evt evt = {
+		.type = EVT_HELLO,
+		.hello = {
+			.proto_ver = PROTO_VER,
+			.fw = FW_VERSION,
+			.fw_len = strlen(FW_VERSION),
+		},
+	};
+
+	encode_and_send(&evt, core_time_now());
 }
 
-size_t bridge_apdu_request(uint8_t *buf, size_t cap, const uint8_t *apdu, size_t len)
+static void send_atr_set(uint16_t stored_len)
 {
-	return put_apdu_evt(buf, cap, EVT_APDU_REQUEST, apdu, len);
+	struct proto_evt evt = {
+		.type = EVT_ATR_SET,
+		.atr_set = { .stored_len = stored_len },
+	};
+
+	encode_and_send(&evt, core_time_now());
 }
 
-size_t bridge_apdu_response(uint8_t *buf, size_t cap, const uint8_t *apdu, size_t len)
+/* Map one session event onto its wire TYPE + payload. Returns false for
+ * EVT_NONE (queue empty, nothing to send). */
+static bool session_evt_to_proto(const struct iso7816_session *s,
+				  enum iso7816_session_evt evt, struct proto_evt *out)
 {
-	return put_apdu_evt(buf, cap, EVT_APDU_RESPONSE, apdu, len);
+	switch (evt) {
+	case ISO7816_SESSION_EVT_RESET_COLD:
+		out->type = EVT_RESET_COLD;
+		return true;
+	case ISO7816_SESSION_EVT_RESET_SOFT:
+		out->type = EVT_RESET_SOFT;
+		return true;
+	case ISO7816_SESSION_EVT_READY:
+		out->type = EVT_READY;
+		return true;
+	case ISO7816_SESSION_EVT_MODE_UPDATE:
+		out->type = EVT_MODE_UPDATE;
+		out->mode.f = current_etu;
+		return true;
+	case ISO7816_SESSION_EVT_IGNORE_1V8:
+		out->type = EVT_IGNORE_1V8;
+		return true;
+	case ISO7816_SESSION_EVT_RX_BYTE:
+		out->type = EVT_RX_BYTE;
+		out->rx.byte = s->byte;
+		out->rx.valid = s->byte_valid;
+		return true;
+	case ISO7816_SESSION_EVT_TX_BYTE:
+		out->type = EVT_TX_BYTE;
+		out->tx.byte = s->byte;
+		return true;
+	case ISO7816_SESSION_EVT_START_CLOCKING:
+		out->type = EVT_START_CLOCKING;
+		return true;
+	case ISO7816_SESSION_EVT_STOP_CLOCKING:
+		out->type = EVT_STOP_CLOCKING;
+		return true;
+	case ISO7816_SESSION_EVT_OVR_HW:
+		out->type = EVT_OVR_HW;
+		return true;
+	case ISO7816_SESSION_EVT_RING_LAP:
+		out->type = EVT_RING_LAP;
+		return true;
+	case ISO7816_SESSION_EVT_NONE:
+	default:
+		return false;
+	}
 }
 
-size_t bridge_handle(const uint8_t *cmd, size_t clen, uint8_t *resp, size_t cap)
+/* Card thread: never blocks, never sleeps. iso7816_session_step() is the only
+ * call into the transceiver, so this is the one thread allowed near the wire. */
+static void uplink_thread(void *p1, void *p2, void *p3)
 {
-	if (clen == 0) {                                 /* connect -> greet with HELLO */
-		size_t fw = strlen(FW_VERSION);
-		if (fw > cap - (ENV_LEN + 4))            /* keep the frame inside `resp` */
-			fw = cap - (ENV_LEN + 4);
-		size_t n = put_envelope(resp, EVT_HELLO);
-		sys_put_le16(2 + fw, resp + n);          /* LEN = PROTO_VER(2) + FW */
-		sys_put_le16(PROTO_VER, resp + n + 2);
-		memcpy(resp + n + 4, FW_VERSION, fw);
-		return n + 4 + fw;
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+	struct iso7816_session *s = p1;
+	bool was_connected = false;
+
+	while (1) {
+		bool connected = apdu_webusb_connected();
+
+		if (connected && !was_connected) {
+			send_hello();
+		}
+		was_connected = connected;
+
+		enum iso7816_session_evt evt = iso7816_session_step(s);
+		struct proto_evt pevt;
+
+		if (session_evt_to_proto(s, evt, &pevt)) {
+			encode_and_send(&pevt, s->core_time);
+		}
+	}
+}
+
+/* Bridge thread: blocks at 0% CPU in apdu_webusb_recv() until the browser
+ * sends something. Owns the value-level checks proto_decode skips on purpose. */
+static void downlink_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+	struct iso7816_session *s = p1;
+
+	while (1) {
+		uint8_t buf[APDU_WEBUSB_MAX_FRAME];
+		size_t len = apdu_webusb_recv(buf, sizeof(buf));
+
+		struct proto_cmd cmd;
+		if (!proto_decode(buf, len, &cmd)) {
+			continue; /* short/truncated/unknown TYPE; nothing to ack */
+		}
+
+		switch (cmd.type) {
+		case PROTO_CMD_SEND_BYTES:
+			iso7816_session_send(s, cmd.send.bytes, cmd.send.len);
+			break;
+
+		case PROTO_CMD_SET_MODE:
+			if (cmd.set_mode.f != 0 && cmd.set_mode.f >= ETU_MIN &&
+			    cmd.set_mode.f <= ETU_MAX) {
+				current_etu = cmd.set_mode.f;
+				iso7816_session_set_pps(s, cmd.set_mode.f);
+			}
+			break;
+
+		case PROTO_CMD_SET_ATR: {
+			uint16_t stored = MIN(cmd.set_atr.len, ATR_MAX);
+
+			iso7816_session_set_atr(s, cmd.set_atr.atr, stored);
+			send_atr_set(stored);
+			break;
+		}
+		}
+	}
+}
+
+int bridge_init(struct iso7816_session *s)
+{
+	int ret = apdu_webusb_init();
+
+	if (ret) {
+		LOG_ERR("apdu_webusb_init failed (%d)", ret);
+		return ret;
 	}
 
-	if (clen < 5)                                    /* runt: no envelope */
-		return 0;
-	uint8_t type = cmd[4];                           /* envelope: ID(4) TYPE(1) */
+	k_mutex_init(&encoder_lock);
 
-	if (type == CMD_SET_ATR) {
-		if (clen < 7)                            /* need LEN field */
-			return 0;
-		size_t len = sys_get_le16(cmd + 5);
-		len = MIN(len, clen - 7);                /* trust boundary: clamp to packet */
-		len = MIN(len, sizeof atr_buf);
-		memcpy(atr_buf, cmd + 7, len);
-		atr_len = len;
+	k_thread_create(&uplink_thread_data, uplink_stack, UPLINK_STACK_SIZE,
+			 uplink_thread, s, NULL, NULL, UPLINK_PRIO, 0, K_NO_WAIT);
+	k_thread_name_set(&uplink_thread_data, "bridge_uplink");
 
-		size_t n = put_envelope(resp, EVT_ATR_SET);
-		sys_put_le16(atr_len, resp + n);         /* LEN = stored ATR byte count */
-		return n + 2;
-	}
+	k_thread_create(&downlink_thread_data, downlink_stack, DOWNLINK_STACK_SIZE,
+			 downlink_thread, s, NULL, NULL, DOWNLINK_PRIO, 0, K_NO_WAIT);
+	k_thread_name_set(&downlink_thread_data, "bridge_downlink");
 
-	return 0;                                        /* unhandled TYPE */
+	return 0;
 }

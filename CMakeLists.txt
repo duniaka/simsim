@@ -12,13 +12,23 @@ endif()
 
 # Out-of-tree drivers, pulled in as Zephyr modules so their zephyr_library()
 # targets are linked (an app-level add_subdirectory runs too late for that).
+# Each module exports its own headers (zephyr_include_directories) so the app
+# resolves <iso7816_io.h> / <apdu_webusb.h> without an app-level include path.
 list(APPEND EXTRA_ZEPHYR_MODULES ${CMAKE_CURRENT_SOURCE_DIR}/drivers/apdu-webusb)
-list(APPEND EXTRA_ZEPHYR_MODULES ${CMAKE_CURRENT_SOURCE_DIR}/drivers/usart-spi)
+list(APPEND EXTRA_ZEPHYR_MODULES ${CMAKE_CURRENT_SOURCE_DIR}/drivers/iso7816-io)
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(sim_scan)
 
-target_sources(app PRIVATE src/main.c src/sim.c src/commands.c src/iso7816.c src/bridge.c)
+# Redesigned app layer: main (entry) + bridge (composition root) + the two pure
+# protocol codecs. Listed sources are added only once they exist, so the tree
+# configures while the stack is still header-only.
+target_sources(app PRIVATE src/main.c)
+foreach(src src/bridge.c src/proto_encode.c src/proto_decode.c)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${src})
+    target_sources(app PRIVATE ${src})
+  endif()
+endforeach()
 target_include_directories(app PRIVATE src)
 
 # Firmware version for the HELLO frame (specs/protocol.md).

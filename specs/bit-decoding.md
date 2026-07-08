@@ -8,9 +8,9 @@ without ever buffering the whole burst.
      >    byte packing means the earliest sample is in the *low* byte; a byte-swap
      >    (not a bit-reverse) is what makes the word monotonic for `CLZ`. Removed
      >    the dead `falling` line and the `__CLZ(~inv)` double-negation.
-> 2. **Character frame:** T=0 char is **10 etu** (start + 8 data + parity),
-     >    not 13. No ISO "stop bit"; guard time gives ≥12 etu between start edges.
-     >    Added the T=0 parity error-signal path.
+> 2. **Character frame:** T=0 char is start + 8 data + parity, then the line is
+     >    held high for the stop bit and guard time (≥2 etu, so ≥12 etu between
+     >    start edges). Added the T=0 parity error-signal path.
 > 3. **`decode_bit` widened:** old 2-byte slice + byte LUT overflow silently
      >    for `w>8` (the F=372 case). Now 4-byte load + `__builtin_popcount`.
 > 4. **Buffer sizing** corrected (~1.1 MB, not 144 KB) — strengthens the
@@ -42,8 +42,11 @@ SPI ──DMA(circular)──> ring buf ──HT/TC IRQ──> decode word-at-a-
 
 - Circular DMA, half-transfer (HT) + transfer-complete (TC) IRQ →
   double-buffer. Decode the half the DMA is not writing.
-- Timing is **deterministic from stream position**: sample index × card-clock
-  period. No per-byte CPU timestamp. `time = base + (sample_idx / F) * etu_ns`.
+- **Sample index is used only *locally*** — inside a character, to march bit
+  centers (`S + f/2 + k*f`). It is **not** an absolute wire clock: the running
+  count across DMA laps isn't reliable here, so we do **not** derive timestamps
+  from it. Each framed byte instead gets a **CPU cycle-counter stamp** (`core_time`,
+  the only timeline reported upstream — see specs/protocol.md).
 - **Straddle:** a character spans up to ~12·F samples and will cross the
   HT/TC boundary. The decoder must be allowed to read a few bytes *into the
   next half* (safe as long as it stays behind the DMA write pointer), or carry
@@ -136,10 +139,10 @@ small sequence). Don't feed a `>8`-bit `slice` straight into `popcnt8`.
 
 ## Assemble char (T=0)
 
-**10-etu character:** start(0) + 8 data + even-parity. There is **no** ISO
-"stop bit"; the line returns high after parity, and guard time makes the
-minimum interval between consecutive *start* edges **≥ 12 etu** (so ≥ 2 etu
-high after the parity bit; extra guard time extends it). Per char:
+**Character:** start(0) + 8 data + even-parity, then the line is held **high**
+for the stop bit and guard time. That trailing high is ≥ 2 etu (extra guard
+time extends it — e.g. 1 stop + 2 guard), making the minimum interval between
+consecutive *start* edges **≥ 12 etu**. Per char:
 
 1. Confirm start bit `0` at center 0.
 2. Decode data bits 1..8 → byte.
@@ -148,10 +151,10 @@ high after the parity bit; extra guard time extends it). Per char:
    `__RBIT(b) >> 24`.
 4. **Parity** (even): `__builtin_parity(byte ^ parity_bit) == 0`. XOR-reduce.
    XOR belongs here, not in voting.
-5. **Error signal (T=0):** on parity error the receiver may pull I/O low for
-   ~1–2 etu during the guard time to request a character repeat. If you
-   implement RX-with-NAK, watch the guard window; if you only decode, expect
-   the character to be **retransmitted** and de-dup accordingly.
+5. **Parity fail (this device):** we do **not** NAK and do **not** de-dup. The
+   framed byte goes up as `RX_BYTE` with `VALID=0` (raw value); if the reader
+   retransmits, that copy goes up as another `RX_BYTE`. The browser is the brain
+   — retransmit/NAK policy lives there, not on the wire.
 6. **Re-anchor `S` at every char** from that char's own start edge — clock
    drift accumulates otherwise.
 
@@ -163,18 +166,17 @@ clocks). Direct convention, per byte:
 1. Drive I/O **low** for 1 etu (start).
 2. For `k = 0..7`: drive data bit `k` **LSB first**, `H=1 / L=0`, 1 etu each.
 3. Drive **even parity** = XOR-reduce of the 8 data bits, 1 etu.
-4. Release **high** for ≥ 2 etu guard.
-5. Optional: sample I/O during guard — if the receiver pulls low, it's a
-   parity NAK; **retransmit** the character.
-
-Inverse convention: invert logic levels and send **MSB first** (see below).
+4. Release **high** for ≥ 2 etu (stop bit + guard).
+5. TX-NAK is **not handled** this version: we clock out the staged bytes as-is.
+   A reader pulling I/O low during guard (parity NAK) is ignored — the browser
+   drives any resend by staging the bytes again.
 
 ## Convention
 
-The TS byte decides: `0x3B` direct, `0x3F` inverse. Direct = `H=1`, LSB-first.
-Inverse = logic inverted (`L=1`) + MSB-first. Apply inverse **after** decode by
-remapping through a 256-entry LUT (true = bit-reverse of the inverted 8 bits);
-don't branch the hot loop.
+**Direct only (`TS = 0x3B`): `H=1`, LSB-first, even parity.** Inverse (`0x3F`,
+logic inverted + MSB-first) is out of scope this version. If it's ever added,
+apply it **after** decode by remapping through a 256-entry LUT (true =
+bit-reverse of the inverted 8 bits) so the hot loop never branches.
 
 ## Where each op belongs
 

@@ -3,6 +3,9 @@
 Little-endian. Every command is the **envelope**, then a `TYPE` **extension**.
 Both below as field / width / notes. Device → host: [protocol.md](protocol.md).
 
+The browser is the card brain: it watches the relayed byte stream, reassembles
+APDUs itself, and drives the reply with `SEND_BYTES`. The device parses nothing.
+
 ## Envelope
 
 | Field  | Width  | Notes                    |
@@ -12,23 +15,22 @@ Both below as field / width / notes. Device → host: [protocol.md](protocol.md)
 
 ## Extensions
 
-### `0x01` APDU_REPLY
-
-| Field     | Width       | Notes                                                    |
-|-----------|-------------|----------------------------------------------------------|
-| `LEN`     | uint16      | response APDU byte count                                 |
-| `PAYLOAD` | `LEN` bytes | response APDU (data + SW1 SW2); one at a time after an `APDU_REQUEST` |
-
-### `0x02` SET_MODE
-
-| Field   | Width  | Notes                                                   |
-|---------|--------|---------------------------------------------------------|
-| `F`     | uint16 | samples per etu; `0` = keep                             |
-| `proto` | uint8  | `0` = T=0, `1` = T=1; `0xFF` = keep; device replies `MODE_UPDATE` |
-
-### `0x03` SET_ATR
+### `0x01` SEND_BYTES
 
 | Field     | Width       | Notes                                                          |
 |-----------|-------------|----------------------------------------------------------------|
-| `LEN`     | uint16      | ATR byte count (must include TS)                               |
-| `PAYLOAD` | `LEN` bytes | raw ATR sent on the next reset; device replies `ATR_SET`      |
+| `LEN`     | uint16      | byte count to clock out                                        |
+| `PAYLOAD` | `LEN` bytes | raw bytes driven onto the I/O line, card → reader, in order    |
+
+### `0x02` SET_MODE
+
+| Field | Width  | Notes                                                        |
+|-------|--------|--------------------------------------------------------------|
+| `F`   | uint16 | samples per etu; `0` = keep. Device replies `MODE_UPDATE`. Only the etu changes — the reader owns the clock |
+
+### `0x03` SET_ATR
+
+| Field     | Width       | Notes                                                     |
+|-----------|-------------|-----------------------------------------------------------|
+| `LEN`     | uint16      | ATR byte count (must include TS; truncated to 33)         |
+| `PAYLOAD` | `LEN` bytes | raw ATR sent on the next reset; device replies `ATR_SET`  |

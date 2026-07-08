@@ -1,32 +1,61 @@
-/* Entry point. Everything happens in the layers below:
- *   reader.c  — RST line + card-present GPIO
- *   spi.c     — oversample/drive the ISO 7816 I/O line via SPI slave + DMA
- *   iso7816.c — T=0 codec: waveform <-> bytes <-> command frames
- *   sim.c     — session state machine orchestrating the above (incl. the
- *               command -> reply stub, until real TPDU handling lands) */
-#include <stdio.h>
-#include <zephyr/drivers/gpio.h>
-#include <zephyr/shell/shell.h>
+/*
+ * Entry point (—): the composition root's launcher.
+ *
+ * Brings up the stack bottom-up, then gets out of the way. The wire side is a
+ * three-layer stack of caller-owned structs:
+ *
+ *   iso7816_io       SPI1 slave + DMA byte transceiver          (drivers/iso7816-io)
+ *   iso7816_session  card-session FSM on top of that io         (drivers/iso7816-io)
+ *   bridge           couples the session to the browser (WebUSB) and spawns the
+ *                    two pump threads that run the whole thing   (src/bridge.h)
+ *
+ * main just allocates the io/session handles, inits them in order, and hands the
+ * session to bridge_init(). The bridge owns both pump threads (uplink on the card
+ * thread, downlink on the bridge thread) — once it returns there is nothing left
+ * for main to tick, so the main thread simply exits and the pumps run on.
+ */
 
-#include "sim.h"
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+
+#include <iso7816_io.h>
+#include <iso7816_session.h>
+
 #include "bridge.h"
-#include "apdu-webusb.h"
+
+LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
+
+/* Power-on line timing (ISO 7816-3 defaults; the reader renegotiates via PPS,
+ * after which the bridge feeds a new etu down through set_pps). */
+#define ETU_CLOCKS_DEFAULT 372 /* Fi/Di = 372/1, reader clocks per bit */
+#define TX_GUARD_ETU       2   /* idle etus before we start driving a reply */
+
+/* Caller-owned handles for the wire stack. Static (not on main's stack): the
+ * bridge's pump threads keep using them after main returns. Zeroed by BSS, then
+ * initialized by their _init() calls below. */
+static struct iso7816_io io;
+static struct iso7816_session session;
 
 int main(void)
 {
-	sim_init();
-	apdu_webusb_init(bridge_handle);  /* browser speaks the protocol.md frames */
+	const struct iso7816_io_config io_cfg = {
+		.etu_clocks = ETU_CLOCKS_DEFAULT,
+		.tx_guard_etu = TX_GUARD_ETU,
+	};
 
-	printf("Card simulator ready\n");
-	while (1)
-		sim_step();
+	/* Bottom-up: SPI/DMA transceiver, then the session bound to it (grabs the
+	 * RST line and latches the power-on ATR, parks in WAIT_RST). */
+	iso7816_io_init(&io, &io_cfg);
+	iso7816_session_init(&session, &io);
+
+	/* Bring up WebUSB and spawn the uplink/downlink pumps. After this returns
+	 * the bridge runs on its own — main has nothing left to tick. */
+	int ret = bridge_init(&session);
+	if (ret) {
+		LOG_ERR("bridge_init failed (%d); card session is not relaying", ret);
+		return ret;
+	}
+
+	LOG_INF("simsim up: ISO 7816 T=0 card emulator relaying to WebUSB");
+	return 0;
 }
-
-/* Shell commands for bench bring-up; handlers live in commands.c. */
-int cmd_card_insert(const struct shell *sh, size_t argc, char **argv);
-int cmd_card_remove(const struct shell *sh, size_t argc, char **argv);
-int cmd_send_atr(const struct shell *sh, size_t argc, char **argv);
-
-SHELL_CMD_REGISTER(card_insert, NULL, "Assert card-present (pull PA7 low)", cmd_card_insert);
-SHELL_CMD_REGISTER(card_remove, NULL, "Deassert card-present (release PA7)", cmd_card_remove);
-SHELL_CMD_REGISTER(send_atr,    NULL, "Force send ATR now",                  cmd_send_atr);
