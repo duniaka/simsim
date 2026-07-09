@@ -46,11 +46,11 @@ enum {
 
 #define UPLINK_STACK_SIZE   2048
 #define DOWNLINK_STACK_SIZE 2048
-/* Downlink sits ABOVE uplink on purpose. Uplink is a non-blocking hot loop, so
- * if it outranked downlink it would starve it and browser commands would never
- * be serviced. Downlink blocks in apdu_webusb_recv() at 0% CPU ~always; a rare
- * host frame briefly preempts uplink for bounded, non-blocking staging work,
- * then it blocks again — so uplink still owns the wire the rest of the time.
+/* Downlink sits ABOVE uplink on purpose. Uplink now sleeps on uplink_wake between
+ * events, but while it's draining the ring it runs without yielding, so keeping
+ * downlink higher lets a rare host frame preempt it for bounded, non-blocking
+ * staging work; downlink then blocks again in apdu_webusb_recv() at 0% CPU, so
+ * uplink still owns the wire the rest of the time.
  * (The device_next USB threads are cooperative, so uplink can't starve them.) */
 #define DOWNLINK_PRIO K_PRIO_PREEMPT(1)
 #define UPLINK_PRIO   K_PRIO_PREEMPT(2)
@@ -59,6 +59,18 @@ K_THREAD_STACK_DEFINE(uplink_stack, UPLINK_STACK_SIZE);
 K_THREAD_STACK_DEFINE(downlink_stack, DOWNLINK_STACK_SIZE);
 static struct k_thread uplink_thread_data;
 static struct k_thread downlink_thread_data;
+
+/* Uplink's wake: the RX DMA half/full-transfer IRQ and the RST ISR give it (via
+ * iso7816_session_set_wake), and downlink gives it after staging a reply — so the
+ * pump sleeps here instead of busy-polling the wire. Binary (max 1): a burst of
+ * gives coalesces into one pending wake, which the drain loop empties. */
+static K_SEM_DEFINE(uplink_wake, 0, 1);
+
+/* Lazy liveness tick. The live path is event-driven, but when the reader stops
+ * clocking no wake ever comes — so bound how long uplink can sleep before it runs
+ * its clock-alive / RST / TX-flush checks anyway. Not latency-critical (a dead
+ * clock means the card is idle/removed), so tens of ms is plenty. */
+#define UPLINK_IDLE_TICK K_MSEC(20)
 
 /* Frame-ID counter + its lock: both pumps encode (uplink for wire events and
  * HELLO, downlink for the ATR_SET ack), so next_id is shared state. The lock
@@ -175,8 +187,9 @@ static bool session_evt_to_proto(const struct iso7816_session *s,
 	}
 }
 
-/* Card thread: never blocks, never sleeps. iso7816_session_step() is the only
- * call into the transceiver, so this is the one thread allowed near the wire. */
+/* Card thread: sleeps on uplink_wake between events instead of busy-polling.
+ * iso7816_session_step() is the only call into the transceiver, so this is the one
+ * thread allowed near the wire. */
 static void uplink_thread(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p2);
@@ -185,6 +198,10 @@ static void uplink_thread(void *p1, void *p2, void *p3)
 	bool was_connected = false;
 
 	while (1) {
+		/* Wait for fresh samples (RX DMA), a reset edge, or a staged reply to
+		 * wake us — or the idle tick, so the dead-clock/USB checks still run. */
+		k_sem_take(&uplink_wake, UPLINK_IDLE_TICK);
+
 		bool connected = apdu_webusb_connected(&apdu_usb);
 
 		if (connected && !was_connected) {
@@ -192,12 +209,20 @@ static void uplink_thread(void *p1, void *p2, void *p3)
 		}
 		was_connected = connected;
 
-		enum iso7816_session_evt evt = iso7816_session_step(s);
-		struct proto_evt pevt;
+		/* Drain everything the ring holds right now: step() decodes one byte /
+		 * returns one event per call, so loop until it's empty (EVT_NONE), then
+		 * go back to sleep. One wake can cover several buffered characters. */
+		enum iso7816_session_evt evt;
 
-		if (session_evt_to_proto(s, evt, &pevt)) {
-			encode_and_send(&pevt, s->core_time);
-		}
+		do {
+			evt = iso7816_session_step(s);
+
+			struct proto_evt pevt;
+
+			if (session_evt_to_proto(s, evt, &pevt)) {
+				encode_and_send(&pevt, s->core_time);
+			}
+		} while (evt != ISO7816_SESSION_EVT_NONE);
 	}
 }
 
@@ -221,6 +246,7 @@ static void downlink_thread(void *p1, void *p2, void *p3)
 		switch (cmd.type) {
 		case PROTO_CMD_SEND_BYTES:
 			iso7816_session_send(s, cmd.send.bytes, cmd.send.len);
+			k_sem_give(&uplink_wake); /* reply staged — wake uplink to clock it out */
 			break;
 
 		case PROTO_CMD_SET_MODE:
@@ -232,6 +258,7 @@ static void downlink_thread(void *p1, void *p2, void *p3)
 				current_etu = cmd.set_mode.f;
 			}
 			iso7816_session_set_pps(s, current_etu);
+			k_sem_give(&uplink_wake); /* MODE_UPDATE queued — wake uplink to deliver it */
 			break;
 
 		case PROTO_CMD_SET_ATR: {
@@ -262,13 +289,17 @@ int bridge_init(struct iso7816_session *s)
 
 	k_mutex_init(&encoder_lock);
 
+	/* Arm the one wake sem for both the RST ISR and the RX DMA IRQ (this forwards
+	 * to iso7816_io_set_wake), so uplink can sleep on it. Must precede the threads:
+	 * uplink blocks on it the moment it starts. */
+	iso7816_session_set_wake(s, &uplink_wake);
+
 	/* Downlink first, on purpose: it's higher priority than this (main) thread,
 	 * so creating it with K_NO_WAIT preempts main immediately — but its body
 	 * blocks straight away in apdu_webusb_recv() (K_FOREVER), handing the CPU
-	 * back here to create uplink next. Uplink is a hot loop that NEVER yields
-	 * once running, so if it were created first it would preempt main the same
-	 * way and then never give the CPU back — main would starve before reaching
-	 * this second k_thread_create, and downlink would never be created at all. */
+	 * back here to create uplink next. Uplink now blocks on uplink_wake (empty at
+	 * start), so the old starvation risk is gone; we keep this order anyway so
+	 * downlink is ready before uplink can run. */
 	k_thread_create(&downlink_thread_data, downlink_stack, DOWNLINK_STACK_SIZE,
 			 downlink_thread, s, NULL, NULL, DOWNLINK_PRIO, 0, K_NO_WAIT);
 	k_thread_name_set(&downlink_thread_data, "bridge_downlink");

@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct k_sem; /* caller-owned wake object; see iso7816_io_set_wake */
+
 /*
  * ISO 7816 I/O line driver (layer 2).
  *
@@ -78,6 +80,7 @@ struct iso7816_io {
     uint64_t rx_start; /* etu-grid anchor: start-bit sample of the current/next byte */
     int8_t rx_bit; /* next data bit 0..8; -1 = unlocked (find first edge), -2 = hunting next start on grid */
     uint8_t rx_acc;
+    struct k_sem *wake; /* given on fresh oversamples (RX DMA HT/TC); NULL = none */
     bool tx_active; /* mid-send: half-duplex, ignore RX  */
     uint8_t tx_buf[ISO7816_IO_TX_BUF_LEN]; /* send_bytes()'s encoded waveform */
 };
@@ -92,6 +95,22 @@ void iso7816_io_init(struct iso7816_io *su, const struct iso7816_io_config *cfg)
  * mid-byte; call it between characters (e.g. right after the PPS exchange).
  */
 void iso7816_io_set_etu_size(struct iso7816_io *su, uint16_t etu_clocks);
+
+/*
+ * Register a wake semaphore the driver gives from the RX DMA half/full-transfer
+ * IRQ whenever fresh oversamples land, so the caller can sleep on the receive
+ * path instead of busy-polling: wait on the sem, drain iso7816_io_receive_byte
+ * until RX_NONE, wait again. It's a hint about *when* to poll, not a byte-ready
+ * flag — a wake can arrive mid-character, so receive_byte may still return
+ * RX_NONE right after one; just wait again. Pass a binary sem (max count 1) so a
+ * burst of samples coalesces into a single pending wake.
+ *
+ * The driver only gives it, never takes; the k_sem_take stays with the caller.
+ * When the reader stops clocking no samples land and no wake comes, so the caller
+ * MUST wait with a timeout to still notice a dead clock (card removed). Optional:
+ * leave NULL for the old free-running poll behaviour. Call once after init.
+ */
+void iso7816_io_set_wake(struct iso7816_io *su, struct k_sem *wake);
 
 /*
  * Begin (or restart) receiving: re-arms sampling and drops any half-read byte.

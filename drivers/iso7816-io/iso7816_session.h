@@ -107,6 +107,7 @@ struct iso7816_session {
     atomic_t rst_edges;       /* rising edges seen so far (ISR-incremented) */
     uint32_t rst_edges_seen;  /* edges step() has consumed */
 
+    struct k_sem *wake;       /* given from the RST ISR so a reset edge wakes the pump */
     bool     clocking;        /* last observed reader-clock state (START/STOP_CLOCKING) */
     bool     probe_seen;      /* consumed the reader's 1.8 V class-probe RST this cold start */
     int64_t  probe_deadline;  /* uptime by which a lone probe edge is abandoned (ms) */
@@ -156,6 +157,15 @@ struct iso7816_session {
  * (so zeroing the struct is not enough — call this). Call once.
  */
 void iso7816_session_init(struct iso7816_session *s, struct iso7816_io *io);
+
+/*
+ * Arm the whole relay with one wake semaphore: a reset edge (RST GPIO ISR) and
+ * fresh RX samples both nudge the caller's pump, so it can sleep on the sem instead
+ * of busy-polling. Forwards to iso7816_io_set_wake, so this one call wires both the
+ * session and its iso7816_io. Give-only, caller-owned, optional. Call once after
+ * init.
+ */
+void iso7816_session_set_wake(struct iso7816_session *s, struct k_sem *wake);
 
 /*
  * Advance the session one tick, then return the next event off the queue (or

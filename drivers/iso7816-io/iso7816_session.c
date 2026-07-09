@@ -89,8 +89,11 @@ static void rst_isr(const struct device *port, struct gpio_callback *cb, uint32_
 	struct iso7816_session *s = CONTAINER_OF(cb, struct iso7816_session, rst_cb);
 
 	/* Reject runt edges: only count it if RST is still high in-ISR. */
-	if (gpio_pin_get_dt(&rst_spec))
+	if (gpio_pin_get_dt(&rst_spec)) {
 		atomic_inc(&s->rst_edges);
+		if (s->wake)
+			k_sem_give(s->wake); /* wake the pump now: ATR window is tight */
+	}
 }
 
 /* Send whatever is staged in tx_pend, posting a TX_BYTE per byte. Copies out under
@@ -210,6 +213,7 @@ void iso7816_session_init(struct iso7816_session *s, struct iso7816_io *io)
 
 	atomic_set(&s->rst_edges, 0);
 	s->rst_edges_seen = 0;
+	s->wake = NULL;
 	s->clocking = false;
 	s->probe_seen = false;
 	s->tx_pend_len = 0;
@@ -224,6 +228,12 @@ void iso7816_session_init(struct iso7816_session *s, struct iso7816_io *io)
 	gpio_pin_interrupt_configure_dt(&rst_spec, GPIO_INT_EDGE_RISING);
 	gpio_init_callback(&s->rst_cb, rst_isr, BIT(rst_spec.pin));
 	gpio_add_callback(rst_spec.port, &s->rst_cb);
+}
+
+void iso7816_session_set_wake(struct iso7816_session *s, struct k_sem *wake)
+{
+	s->wake = wake;
+	iso7816_io_set_wake(s->io, wake); /* arm the transceiver's RX wake with the same sem */
 }
 
 enum iso7816_session_evt iso7816_session_step(struct iso7816_session *s)

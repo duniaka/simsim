@@ -47,7 +47,9 @@
 #define SCK_GPIO        GPIOA /* reader clock; polled to count etus */
 #define SCK_PIN         LL_GPIO_PIN_5
 
-#define DMA2_STREAM3_IRQN    59 /* STM32F411 vector table: DMA2 Stream3 global IRQ */
+#define DMA2_STREAM2_IRQN    58 /* STM32F411 vector table: DMA2 Stream2 global IRQ (RX) */
+#define DMA2_STREAM3_IRQN    59 /* STM32F411 vector table: DMA2 Stream3 global IRQ (TX) */
+#define RX_ISR_IRQ_PRIO      1
 #define TX_ISR_IRQ_PRIO      1
 
 /* Abort a transmit if the reader clock stalls this long, instead of spinning
@@ -77,14 +79,16 @@ static void spi_apply_mode(void)
 }
 
 static void iso7816_io_tx_isr(const void *arg);
+static void iso7816_io_rx_isr(const void *arg);
 
 /* IRQ_CONNECT's isr_param must be a compile-time constant (it's placed into
  * the static software ISR table), so the caller-owned `su` pointer can't go
- * through it directly even though it's only known at init time. This one
- * back-pointer, set once in iso7816_io_init and read only by the ISR, is the
+ * through it directly even though it's only known at init time. These two
+ * back-pointers, set once in iso7816_io_init and read only by the ISRs, are the
  * standard workaround — the rest of the driver still touches nothing but
  * the caller-owned struct. */
 static struct iso7816_io *tx_isr_su;
+static struct iso7816_io *rx_isr_su;
 
 static uint64_t core_time_now(void)
 {
@@ -155,6 +159,7 @@ void iso7816_io_init(struct iso7816_io *su, const struct iso7816_io_config *cfg)
 	su->rx_start = 0;
 	su->rx_bit = -1;
 	su->rx_acc = 0;
+	su->wake = NULL;
 	su->tx_active = false;
 
 	LL_APB2_GRP1_EnableClock(SPI_PERIPH);
@@ -173,6 +178,10 @@ void iso7816_io_init(struct iso7816_io *su, const struct iso7816_io_config *cfg)
 	LL_DMA_SetPeriphSize(DMA_DEV, DMA_RX_STREAM, LL_DMA_PDATAALIGN_BYTE);
 	LL_DMA_SetMemorySize(DMA_DEV, DMA_RX_STREAM, LL_DMA_MDATAALIGN_BYTE);
 	LL_DMA_SetPeriphAddress(DMA_DEV, DMA_RX_STREAM, (uint32_t)&SPI_DEV->DR);
+	/* half/full-transfer IRQs are the wake source: they fire as the circular ring
+	 * fills, so the caller's pump can sleep on a sem instead of busy-polling. */
+	LL_DMA_EnableIT_HT(DMA_DEV, DMA_RX_STREAM);
+	LL_DMA_EnableIT_TC(DMA_DEV, DMA_RX_STREAM);
 
 	LL_DMA_SetChannelSelection(DMA_DEV, DMA_TX_STREAM, DMA_REQ_CHANNEL);
 	LL_DMA_SetDataTransferDirection(DMA_DEV, DMA_TX_STREAM, LL_DMA_DIRECTION_MEMORY_TO_PERIPH);
@@ -191,6 +200,15 @@ void iso7816_io_init(struct iso7816_io *su, const struct iso7816_io_config *cfg)
 	tx_isr_su = su;
 	IRQ_CONNECT(DMA2_STREAM3_IRQN, TX_ISR_IRQ_PRIO, iso7816_io_tx_isr, NULL, 0);
 	irq_enable(DMA2_STREAM3_IRQN);
+
+	rx_isr_su = su;
+	IRQ_CONNECT(DMA2_STREAM2_IRQN, RX_ISR_IRQ_PRIO, iso7816_io_rx_isr, NULL, 0);
+	irq_enable(DMA2_STREAM2_IRQN);
+}
+
+void iso7816_io_set_wake(struct iso7816_io *su, struct k_sem *wake)
+{
+	su->wake = wake;
 }
 
 void iso7816_io_set_etu_size(struct iso7816_io *su, uint16_t etu_clocks)
@@ -422,6 +440,24 @@ static void iso7816_io_tx_isr(const void *arg)
 	}
 
 	restore_rx(su);
+}
+
+/* DMA2 Stream2 (RX) half/full-transfer IRQ: fresh oversamples just landed in the
+ * circular ring. It only nudges the caller's wake sem so the pump drains
+ * receive_byte instead of busy-polling — it touches no decode state, that all
+ * stays on the card thread. NULL wake (set_wake never called) => silent no-op. */
+static void iso7816_io_rx_isr(const void *arg)
+{
+	(void)arg;
+	struct iso7816_io *su = rx_isr_su;
+
+	if (LL_DMA_IsActiveFlag_HT2(DMA_DEV))
+		LL_DMA_ClearFlag_HT2(DMA_DEV);
+	if (LL_DMA_IsActiveFlag_TC2(DMA_DEV))
+		LL_DMA_ClearFlag_TC2(DMA_DEV);
+
+	if (su->wake)
+		k_sem_give(su->wake);
 }
 
 bool iso7816_io_send_bytes(struct iso7816_io *su, const uint8_t *src, size_t len)
