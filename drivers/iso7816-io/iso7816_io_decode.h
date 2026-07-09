@@ -25,48 +25,26 @@
  * for the stop bit and guard time: at least 2 etu high before the next start
  * (more when the reader adds extra guard time — e.g. 1 stop + 2 guard here), so
  * consecutive start edges sit >=12 etu apart and a longer idle gap is how
- * end-of-frame is spotted upstream. This decoder reads only start..parity; it
- * does not sample the stop/guard tail for the byte value. Direct convention
- * only (TS 0x3B): data LSB-first, high = 1. See specs/bit-decoding.md for the
- * why behind every choice below (REV-not-RBIT anchoring, AND-not-XOR voting).
+ * end-of-frame is spotted upstream. Direct convention only (TS 0x3B): data
+ * LSB-first, high = 1. See specs/bit-decoding.md.
  *
  * Sample indices are buffer-relative and signed so -1 can mean "not found".
- * These functions read forward only and never past `end` / the char's span; the
- * caller must keep that span behind the DMA write pointer before decoding it.
+ * This reads forward only and never past `end`; the caller must keep that span
+ * behind the DMA write pointer before scanning it.
  */
 
 /*
  * Absolute sample index of the first start edge (idle-high falling to low) at or
  * after `from`, bounded by `end`. Skips idle a word at a time, then anchors on
- * the exact falling sample. Returns -1 if [from,end) is all idle. Re-anchor from
- * this per character — clock drift accumulates otherwise.
+ * the exact falling sample. Returns -1 if [from,end) is all idle.
+ *
+ * Used once, to phase-lock the etu grid onto the reader's first start bit. After
+ * that iso7816_io.c free-runs: it samples one point per etu straight off the
+ * grid and never re-anchors. It can do that because the reader clocks our
+ * sampler (SPI slave), so a sample count *is* an etu count with zero drift, and
+ * guard time is a whole number of etus — every later start edge lands on the
+ * grid this first edge fixed. See specs/bit-decoding.md.
  */
 int iso7816_io_find_edge(const uint8_t *buf, int from, int end);
-
-/*
- * Majority-vote one bit: sample a window of `w` samples (odd, e.g. 5) centered
- * on `center` and return the dominant level. Voting beats single-point sampling
- * because glitch/ringing lands on bit boundaries, never the center. Callers put
- * the center at S + f/2 + k*f for data bit k. Widen `w` (~f/8) as `f` grows.
- */
-bool iso7816_io_decode_bit(const uint8_t *buf, int center, int w);
-
-enum iso7816_io_char {
-	ISO7816_IO_CHAR_NONE = 0,  /* char not fully buffered yet (need start..parity) — retry */
-	ISO7816_IO_CHAR_OK,        /* *out holds a good byte */
-	ISO7816_IO_CHAR_PARITY,    /* framed but even parity failed (*out = raw 8 bits) */
-};
-
-/*
- * Decode the one character whose start edge sits at sample `start` (from
- * iso7816_io_find_edge). Votes start + 8 data bits + parity, assembles LSB-first,
- * checks even parity; the vote window scales with f (~f/8, min 5) internally.
- * Needs samples out to the parity center plus vote slack (~start + 10*f) — else
- * ISO7816_IO_CHAR_NONE. The stop/guard tail is not read. On a
- * parity error the byte is returned as-is (CHAR_PARITY); if the reader
- * retransmits, that copy is a separate char — retransmit policy lives upstream.
- */
-enum iso7816_io_char iso7816_io_decode_char(const uint8_t *buf, int start, int f,
-				uint8_t *out);
 
 #endif /* ISO7816_IO_DECODE_H */

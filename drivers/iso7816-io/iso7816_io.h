@@ -75,8 +75,8 @@ struct iso7816_io {
     /* progress of the byte currently being assembled (local decode cursor only,
      * not a timestamp — see struct iso7816_io_byte) */
     uint64_t rx_pos; /* sample cursor within the ring */
-    uint64_t rx_start; /* start-bit sample of current byte */
-    int8_t rx_bit; /* next data bit; -1 = hunting start */
+    uint64_t rx_start; /* etu-grid anchor: start-bit sample of the current/next byte */
+    int8_t rx_bit; /* next data bit 0..8; -1 = unlocked (find first edge), -2 = hunting next start on grid */
     uint8_t rx_acc;
     bool tx_active; /* mid-send: half-duplex, ignore RX  */
     uint8_t tx_buf[ISO7816_IO_TX_BUF_LEN]; /* send_bytes()'s encoded waveform */

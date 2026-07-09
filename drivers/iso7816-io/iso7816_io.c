@@ -108,19 +108,6 @@ static uint64_t rx_sample_count(struct iso7816_io *su)
 	return ((uint64_t)su->rx_wraps * ISO7816_IO_RX_BUF_LEN + (ISO7816_IO_RX_BUF_LEN - ndtr)) * 8;
 }
 
-/* Same vote-width rule as iso7816_io_decode_char (~f/8, min 5, odd) — kept
- * here too since this file drives iso7816_io_decode_bit()/find_edge()
- * directly instead of the whole-character decode_char() (see
- * iso7816_io_receive_byte: the struct's rx_bit/rx_acc track progress
- * incrementally across calls, so a single character can be decoded a bit at
- * a time as its samples arrive, rather than only once the whole span is
- * already buffered). */
-static int vote_w(int f)
-{
-	int w = f / 8;
-	return (w < 5 ? 5 : w) | 1;
-}
-
 /* find_edge, wrapped onto the ring: iso7816_io_find_edge() reads a plain
  * linear buffer, so a scan that crosses the ring's wrap point is split into
  * at most two calls. Returns an absolute sample index, or -1. */
@@ -150,27 +137,13 @@ static int64_t find_edge_abs(const uint8_t *buf, uint64_t from_abs, uint64_t end
 	return e < 0 ? -1 : (int64_t)(from_abs + first + (uint32_t)e);
 }
 
-/* decode_bit, wrapped onto the ring. A vote window is at most ~65 samples
- * (f<=512, see vote_w) — tiny next to the 32768-sample ring — so on the rare
- * call where it straddles the wrap point, just copy it out to a linear
- * scratch instead of teaching the L1 decoder about wraparound. */
-static bool decode_bit_abs(const uint8_t *buf, uint64_t center_abs, int w)
+/* One sample at absolute index `at`, wrapped onto the ring. The free-running
+ * decoder reads a single point per etu (no vote window), so there is nothing to
+ * straddle the wrap point — just mask and index. Idle line is high == 1. */
+static bool sample_abs(const uint8_t *buf, uint64_t at)
 {
-	uint32_t center = (uint32_t)(center_abs & RING_MASK);
-	int32_t lo = (int32_t)center - w / 2;
-
-	if (lo >= 0 && (uint32_t)lo + w <= RING_SAMPLES)
-		return iso7816_io_decode_bit(buf, (int)center, w);
-
-	uint8_t scratch[16] = {0}; /* holds >=128 bits; w maxes out around 65 */
-	for (int i = 0; i < w; i++) {
-		uint32_t s = (uint32_t)((int64_t)center - w / 2 + i) & RING_MASK;
-		bool bit = (buf[s >> 3] >> (7 - (s & 7))) & 1;
-
-		if (bit)
-			scratch[i >> 3] |= 0x80 >> (i & 7);
-	}
-	return iso7816_io_decode_bit(scratch, w / 2, w);
+	uint32_t s = (uint32_t)(at & RING_MASK);
+	return (buf[s >> 3] >> (7 - (s & 7))) & 1;
 }
 
 void iso7816_io_init(struct iso7816_io *su, const struct iso7816_io_config *cfg)
@@ -246,6 +219,24 @@ void iso7816_io_start_rx(struct iso7816_io *su)
 	LL_SPI_EnableDMAReq_RX(SPI_DEV);
 }
 
+/* rx_bit sentinels (rx_bit >= 0 is the next data/parity bit being assembled):
+ *   RX_UNLOCKED — never phase-locked yet; find the first start edge (once).
+ *   RX_HUNT     — locked; sampling the etu grid one point at a time for the
+ *                 next start bit (high = idle/guard, step an etu; low = start). */
+#define RX_UNLOCKED (-1)
+#define RX_HUNT     (-2)
+
+/*
+ * Free-running T=0 decoder. It phase-locks the etu grid exactly once (on the
+ * first start edge) and then samples one point per etu straight off that grid,
+ * never realigning. This is sound only because the reader clocks our sampler
+ * (SPI slave): a sample count is an etu count with zero drift, and ISO 7816
+ * guard time is a whole number of etus — so every later start edge falls on the
+ * grid the first one fixed, and every advance here is an exact multiple of f,
+ * which keeps the grid phase-true even across a garbled byte or a ring overrun.
+ * The one thing it does not survive is the reader restarting its clock at a new
+ * phase; that needs a re-lock (a fresh iso7816_io_start_rx).
+ */
 enum iso7816_io_rx iso7816_io_receive_byte(struct iso7816_io *su, struct iso7816_io_byte *out)
 {
 	if (su->tx_active)
@@ -253,10 +244,13 @@ enum iso7816_io_rx iso7816_io_receive_byte(struct iso7816_io *su, struct iso7816
 
 	uint64_t wpos = rx_sample_count(su);
 	int f = su->cfg.etu_clocks;
-	int w = vote_w(f);
 
 	for (;;) {
-		if (su->rx_bit < 0) {
+		if (su->rx_bit == RX_UNLOCKED) {
+			/* one-time lock: anchor the grid on the first start edge. This
+			 * lock is the only one — a bad phase here poisons the whole
+			 * session — so reject a lone idle glitch by checking the start
+			 * bit still reads low at its centre before committing. */
 			int64_t edge = find_edge_abs(su->rx_buf, su->rx_pos, wpos);
 
 			if (edge < 0) {
@@ -264,28 +258,44 @@ enum iso7816_io_rx iso7816_io_receive_byte(struct iso7816_io *su, struct iso7816
 				return ISO7816_IO_RX_NONE;
 			}
 
-			uint64_t start_at = (uint64_t)edge + f / 2;
+			uint64_t center = (uint64_t)edge + f / 2;
 
-			if (wpos < start_at + (uint32_t)w / 2 + 1)
-				return ISO7816_IO_RX_NONE; /* not buffered yet */
+			if (wpos <= center)
+				return ISO7816_IO_RX_NONE; /* start-bit centre not buffered yet */
 
-			if (decode_bit_abs(su->rx_buf, start_at, w)) {
-				/* glitch, not a real start bit: resume hunting past it */
-				su->rx_pos = (uint64_t)edge + 1;
+			if (sample_abs(su->rx_buf, center)) {
+				su->rx_pos = (uint64_t)edge + 1; /* glitch; hunt past it */
 				continue;
 			}
 
-			su->rx_start = (uint64_t)edge;
-			su->rx_bit = 0;
+			su->rx_start = (uint64_t)edge; /* grid anchor + this char's start */
 			su->rx_acc = 0;
+			su->rx_bit = 0; /* the edge we found IS the start bit; decode data */
 		}
 
+		if (su->rx_bit == RX_HUNT) {
+			/* locked: one sample at the centre of the next etu's start slot */
+			uint64_t center = su->rx_start + (uint32_t)f / 2;
+
+			if (wpos <= center)
+				return ISO7816_IO_RX_NONE; /* not buffered yet */
+
+			if (sample_abs(su->rx_buf, center)) {
+				su->rx_start += f; /* idle/guard etu; step the grid */
+				continue;
+			}
+
+			su->rx_acc = 0;
+			su->rx_bit = 0; /* start bit on the grid; decode data */
+		}
+
+		/* assembling: sample the centre of data bit rx_bit (0..7), then parity (8) */
 		uint64_t center = su->rx_start + (uint64_t)f * (su->rx_bit + 1) + f / 2;
 
-		if (wpos < center + (uint32_t)w / 2 + 1)
+		if (wpos <= center)
 			return ISO7816_IO_RX_NONE; /* not buffered yet */
 
-		bool bit = decode_bit_abs(su->rx_buf, center, w);
+		bool bit = sample_abs(su->rx_buf, center);
 
 		if (su->rx_bit < 8) {
 			su->rx_acc |= (uint8_t)bit << su->rx_bit;
@@ -293,14 +303,14 @@ enum iso7816_io_rx iso7816_io_receive_byte(struct iso7816_io *su, struct iso7816
 			continue;
 		}
 
-		/* rx_bit == 8: bit just decoded is the parity bit */
+		/* rx_bit == 8: bit just sampled is the parity bit */
 		int ones = __builtin_popcount(su->rx_acc) + bit;
 
 		out->val = su->rx_acc;
 		out->core_time = core_time_now();
 
-		su->rx_pos = su->rx_start + (uint64_t)f * 10; /* past parity; guard/stop is idle */
-		su->rx_bit = -1;
+		su->rx_start += (uint64_t)f * 10; /* next start slot: past the 10-etu frame */
+		su->rx_bit = RX_HUNT;
 
 		return (ones & 1) ? ISO7816_IO_RX_PARITY : ISO7816_IO_RX_BYTE;
 	}
