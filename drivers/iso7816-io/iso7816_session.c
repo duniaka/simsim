@@ -142,12 +142,7 @@ static void send_atr(struct iso7816_session *s)
 			post(s, ISO7816_SESSION_EVT_TX_BYTE, s->tx_flush[i], true, t);
 		post(s, ISO7816_SESSION_EVT_READY, 0, false, core_time_now());
 
-		/* Don't arm RX yet: send_bytes is async, so the ATR is still clocking
-		 * out. Arming here anchors the free-running grid across the dirty
-		 * TX->RX turnaround (a short line glitch the one-time lock mistakes for
-		 * a start bit, plus reading ahead of the DMA write point). Defer the arm
-		 * to RELAY, once the send has fully drained. */
-		s->rx_arm_pending = true;
+		iso7816_io_start_rx(s->io);
 		s->state = ISO7816_SESSION_RELAY;
 	} else {
 		s->state = ISO7816_SESSION_WAIT_RST;
@@ -189,17 +184,6 @@ static void advance(struct iso7816_session *s)
 
 		flush_tx(s);
 
-		if (s->rx_arm_pending) {
-			/* Wait for the ATR (or a re-ATR) to finish clocking out, then arm RX
-			 * on a clean line: start_rx resets the ring + NDTR and primes it to
-			 * idle, discarding the turnaround glitch so the grid locks on the
-			 * reader's real first start bit. */
-			if (tx_busy(s))
-				break;
-			iso7816_io_start_rx(s->io);
-			s->rx_arm_pending = false;
-		}
-
 		struct iso7816_io_byte b;
 		enum iso7816_io_rx r = iso7816_io_receive_byte(s->io, &b);
 
@@ -232,7 +216,6 @@ void iso7816_session_init(struct iso7816_session *s, struct iso7816_io *io)
 	s->wake = NULL;
 	s->clocking = false;
 	s->probe_seen = false;
-	s->rx_arm_pending = false;
 	s->tx_pend_len = 0;
 
 	k_msgq_init(&s->evt_q, s->evt_q_buf, sizeof(struct iso7816_session_msg),

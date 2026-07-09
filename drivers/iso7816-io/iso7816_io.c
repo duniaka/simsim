@@ -251,15 +251,6 @@ void iso7816_io_start_rx(struct iso7816_io *su)
 	su->rx_bit = -1;
 	su->rx_acc = 0;
 
-	/* Prime the ring to the idle line (high == 0xFF) before any samples land.
-	 * A slot the DMA has not written yet then reads as idle, never as a low
-	 * start bit. Without this, the buffer's stale contents (BSS-zero on the
-	 * first arm = all-low) let the one-time grid lock trip on a phantom start
-	 * edge in unwritten memory: the decoder reads ahead of the DMA write point
-	 * and frames a bogus 0x00 char — low data, then a real idle-high parity bit
-	 * once the writes catch up, which is the tell-tale parity error. */
-	memset(su->rx_buf, 0xFF, ISO7816_IO_RX_BUF_LEN);
-
 	LL_DMA_SetMemoryAddress(DMA_DEV, DMA_RX_STREAM, (uint32_t)su->rx_buf);
 	LL_DMA_SetDataLength(DMA_DEV, DMA_RX_STREAM, ISO7816_IO_RX_BUF_LEN);
 	LL_DMA_EnableStream(DMA_DEV, DMA_RX_STREAM);
@@ -291,18 +282,6 @@ enum iso7816_io_rx iso7816_io_receive_byte(struct iso7816_io *su, struct iso7816
 
 	uint64_t wpos = rx_sample_count(su);
 	int f = su->cfg.etu_clocks;
-
-	/* Hold the write pointer back by one byte (8 samples). NDTR decrements as the
-	 * DMA issues a transfer, which can be a beat ahead of the SRAM write becoming
-	 * visible to the CPU — so the most-recent byte isn't safe to sample yet.
-	 * Without this margin the decoder can read one bit past the true write point
-	 * and pick up the idle-primed (0xFF) ring tail as a phantom high bit (e.g. P1
-	 * 0x04 -> 0x84 with a parity failure). 8 samples is far below one etu (f), so
-	 * the added latency is negligible and the ring can't lap. */
-	if (wpos >= 8)
-		wpos -= 8;
-	else
-		wpos = 0;
 
 	for (;;) {
 		if (su->rx_bit == RX_UNLOCKED) {
