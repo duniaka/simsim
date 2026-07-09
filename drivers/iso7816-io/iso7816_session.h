@@ -110,6 +110,8 @@ struct iso7816_session {
     struct k_sem *wake;       /* given from the RST ISR so a reset edge wakes the pump */
     bool     clocking;        /* last observed reader-clock state (START/STOP_CLOCKING) */
     bool     probe_seen;      /* consumed the reader's 1.8 V class-probe RST this cold start */
+    bool     rx_arm_pending;  /* ATR queued; arm RX only once it has finished clocking out, so
+                               * the grid locks past the TX->RX turnaround, not on its glitch */
     int64_t  probe_deadline;  /* uptime by which a lone probe edge is abandoned (ms) */
 
     uint8_t atr[33]; /* bytes to reply with on the next reset (ISO 7816-3 caps the ATR at 33) */
