@@ -150,6 +150,26 @@ static bool sample_abs(const uint8_t *buf, uint64_t at)
 	return (buf[s >> 3] >> (7 - (s & 7))) & 1;
 }
 
+/* First idle-high (== 1) sample at or after from_abs, else -1 if the window is
+ * all low. Bounded to one ring lap like find_edge_abs. Used to confirm the line
+ * idled high before locking on a start edge (see iso7816_io_receive_byte): a
+ * start bit is a 1->0 transition, never a line that was simply parked low. A
+ * per-sample scan is fine here — the leading low run it walks is short (the
+ * normal idle sample is high, so it returns at from_abs immediately). */
+static int64_t find_idle_abs(const uint8_t *buf, uint64_t from_abs, uint64_t end_abs)
+{
+	uint64_t span = end_abs - from_abs;
+
+	if (span > RING_SAMPLES)
+		span = RING_SAMPLES;
+
+	for (uint64_t i = 0; i < span; i++)
+		if (sample_abs(buf, from_abs + i))
+			return (int64_t)(from_abs + i);
+
+	return -1;
+}
+
 void iso7816_io_init(struct iso7816_io *su, const struct iso7816_io_config *cfg)
 {
 	su->cfg = *cfg;
@@ -267,12 +287,28 @@ enum iso7816_io_rx iso7816_io_receive_byte(struct iso7816_io *su, struct iso7816
 		if (su->rx_bit == RX_UNLOCKED) {
 			/* one-time lock: anchor the grid on the first start edge. This
 			 * lock is the only one — a bad phase here poisons the whole
-			 * session — so reject a lone idle glitch by checking the start
-			 * bit still reads low at its centre before committing. */
-			int64_t edge = find_edge_abs(su->rx_buf, su->rx_pos, wpos);
+			 * session — so it must be a real 1->0 transition, and then the
+			 * start bit must still read low at its centre (rejecting a lone
+			 * idle glitch) before committing.
+			 *
+			 * The 1->0 requirement matters because the I/O line can be parked
+			 * LOW when the reader's clock stops (open-drain released idles
+			 * high, but a clock stopped mid-drive leaves it low), and those
+			 * stale low samples are the first thing captured when it resumes.
+			 * Locking on the first low would then anchor the grid on a
+			 * non-start-bit. So confirm the line idled high first, and take
+			 * the falling edge after that. */
+			int64_t idle = find_idle_abs(su->rx_buf, su->rx_pos, wpos);
+
+			if (idle < 0) {
+				su->rx_pos = wpos; /* still low/unsettled; no idle seen yet */
+				return ISO7816_IO_RX_NONE;
+			}
+
+			int64_t edge = find_edge_abs(su->rx_buf, (uint64_t)idle, wpos);
 
 			if (edge < 0) {
-				su->rx_pos = wpos; /* confirmed idle up to here */
+				su->rx_pos = (uint64_t)idle; /* idle confirmed; edge not here yet */
 				return ISO7816_IO_RX_NONE;
 			}
 
