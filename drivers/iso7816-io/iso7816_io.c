@@ -214,8 +214,10 @@ void iso7816_io_init(struct iso7816_io *su, const struct iso7816_io_config *cfg)
 	LL_DMA_SetPeriphAddress(DMA_DEV, DMA_TX_STREAM, (uint32_t)&SPI_DEV->DR);
 	LL_DMA_EnableIT_TC(DMA_DEV, DMA_TX_STREAM);
 
+	/* SPI itself stays disabled here — see iso7816_io_start_rx(): enabling it
+	 * before the RX DMA request is armed lets the shift register free-run
+	 * unread and overrun before anything is listening. */
 	LL_SPI_SetTransferDirection(SPI_DEV, LL_SPI_HALF_DUPLEX_RX);
-	LL_SPI_Enable(SPI_DEV);
 
 	tx_isr_su = su;
 	IRQ_CONNECT(DMA2_STREAM3_IRQN, TX_ISR_IRQ_PRIO, iso7816_io_tx_isr, NULL, 0);
@@ -263,6 +265,21 @@ void iso7816_io_start_rx(struct iso7816_io *su)
 	LL_DMA_SetMemoryAddress(DMA_DEV, DMA_RX_STREAM, (uint32_t)su->rx_buf);
 	LL_DMA_SetDataLength(DMA_DEV, DMA_RX_STREAM, ISO7816_IO_RX_BUF_LEN);
 	LL_DMA_EnableStream(DMA_DEV, DMA_RX_STREAM);
+
+	/* Enable SPI only now that the DMA stream is already primed and waiting,
+	 * then arm its RX DMA request last. Between a TX finishing (restore_rx)
+	 * and this call, SPI is left disabled on purpose: if it were enabled
+	 * early, the reader's clock would keep shifting bits into the SPI shift
+	 * register with nothing driving DMA yet, RXNE would never get cleared,
+	 * and the register would overrun (SPI_SR OVR) before this function ever
+	 * runs. Whatever stale/duplicated byte the peripheral was sitting on
+	 * then gets handed to DMA the moment EnableDMAReq_RX turns on — with no
+	 * corresponding activity on the wire at all, which is why this looked
+	 * like 1-2 fabricated bytes ahead of the real reception. Enabling SPI
+	 * and the DMA request back-to-back like this leaves no window for that
+	 * to build up: the shift register has nothing pending when DMA starts
+	 * listening, so there's nothing for it to hand over. */
+	LL_SPI_Enable(SPI_DEV);
 	LL_SPI_EnableDMAReq_RX(SPI_DEV);
 }
 
@@ -470,8 +487,12 @@ static void restore_rx(struct iso7816_io *su)
 	LL_SPI_Disable(SPI_DEV);
 	LL_SPI_DisableDMAReq_TX(SPI_DEV);
 	LL_SPI_SetTransferDirection(SPI_DEV, LL_SPI_HALF_DUPLEX_RX);
-	LL_SPI_Enable(SPI_DEV);
 
+	/* SPI stays disabled here, on purpose — see iso7816_io_start_rx(). It is
+	 * only re-enabled there, back-to-back with arming the RX DMA request, so
+	 * there is never a window where SPI is listening with nothing draining
+	 * it. iso7816_io_start_rx() runs once the caller sees tx_active go
+	 * false (session.c's rx_arm_pending), so this handoff is not lost. */
 	su->tx_active = false;
 }
 
